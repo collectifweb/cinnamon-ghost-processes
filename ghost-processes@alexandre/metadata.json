@@ -1,0 +1,14 @@
+{
+    "uuid": "ghost-processes@alexandre",
+    "name": "Processus fantômes",
+    "description": "Repère les applications de développement lancées puis oubliées — serveurs locaux sans fenêtre, orphelins, gros consommateurs — affiche la mémoire réellement récupérable et permet de les arrêter en sécurité.",
+    "version": "1.0.0",
+    "author": "alexandre",
+    "max-instances": 1,
+    "cinnamon-version": [
+        "6.0",
+        "6.2",
+        "6.4",
+        "6.6"
+    ]
+}

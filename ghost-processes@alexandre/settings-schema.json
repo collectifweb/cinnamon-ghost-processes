@@ -1,0 +1,90 @@
+{
+    "head-display": {
+        "type": "header",
+        "description": "Affichage"
+    },
+    "show-label": {
+        "type": "checkbox",
+        "default": true,
+        "description": "Afficher la mémoire récupérable à côté de l'icône",
+        "tooltip": "Le chiffre ne compte que les fantômes confirmés, jamais les applications de bureau ni les services."
+    },
+    "warn-mb": {
+        "type": "spinbutton",
+        "default": 500,
+        "min": 50,
+        "max": 8000,
+        "step": 50,
+        "units": "Mo",
+        "description": "Colorer le compteur au-delà de",
+        "tooltip": "Le compteur passe en alerte quand la mémoire récupérable dépasse ce seuil."
+    },
+
+    "head-scan": {
+        "type": "header",
+        "description": "Analyse"
+    },
+    "refresh-seconds": {
+        "type": "spinbutton",
+        "default": 60,
+        "min": 30,
+        "max": 300,
+        "step": 10,
+        "units": "secondes",
+        "description": "Intervalle d'analyse en arrière-plan",
+        "tooltip": "Une analyse coûte environ 0,25 s. Le menu est toujours rafraîchi à son ouverture, quel que soit cet intervalle."
+    },
+    "hog-mb": {
+        "type": "spinbutton",
+        "default": 250,
+        "min": 50,
+        "max": 4000,
+        "step": 50,
+        "units": "Mo",
+        "description": "Seuil « gros consommateur »",
+        "tooltip": "Un processus sans fenêtre dépassant ce seuil (mémoire propre + swap) est signalé comme suspect."
+    },
+    "min-age-server": {
+        "type": "spinbutton",
+        "default": 300,
+        "min": 30,
+        "max": 7200,
+        "step": 30,
+        "units": "secondes",
+        "description": "Âge minimal d'un serveur avant signalement",
+        "tooltip": "Évite de signaler un serveur de développement que vous venez de lancer."
+    },
+    "min-age-orphan": {
+        "type": "spinbutton",
+        "default": 900,
+        "min": 60,
+        "max": 21600,
+        "step": 60,
+        "units": "secondes",
+        "description": "Âge minimal d'un orphelin avant signalement"
+    },
+
+    "head-kill": {
+        "type": "header",
+        "description": "Arrêt des processus"
+    },
+    "term-wait": {
+        "type": "spinbutton",
+        "default": 3,
+        "min": 1,
+        "max": 30,
+        "step": 1,
+        "units": "secondes",
+        "description": "Attente après un arrêt propre avant de proposer l'arrêt forcé",
+        "tooltip": "Certains processus ont besoin de temps pour écrire leurs fichiers avant de se fermer."
+    },
+
+    "head-ignored": {
+        "type": "header",
+        "description": "Exclusions"
+    },
+    "ignored-info": {
+        "type": "label",
+        "description": "Les exclusions se gèrent depuis le menu de l'applet, par un clic sur « Ignorer ». Elles sont conservées dans ~/.config/ghost-processes/ignored.json."
+    }
+}

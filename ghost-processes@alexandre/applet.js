@@ -1,0 +1,429 @@
+/**
+ * Processus fantômes — applet Cinnamon
+ *
+ * L'applet ne fait que l'interface. Tout le scan et le kill vivent dans
+ * ghostscan.py, appelé en asynchrone : un applet GJS s'exécute DANS le processus
+ * Cinnamon, donc toute I/O lourde synchrone figerait le bureau entier.
+ */
+
+const Applet = imports.ui.applet;
+const Settings = imports.ui.settings;
+const PopupMenu = imports.ui.popupMenu;
+const Mainloop = imports.mainloop;
+const GLib = imports.gi.GLib;
+const Gio = imports.gi.Gio;
+const St = imports.gi.St;
+const Clutter = imports.gi.Clutter;
+const Main = imports.ui.main;
+
+const UUID = "ghost-processes@alexandre";
+const HELPER = GLib.get_home_dir() + "/.local/share/cinnamon/applets/" + UUID + "/ghostscan.py";
+const MB = 1024 * 1024;
+
+const SECTIONS = [
+    { key: "server", title: "Serveurs locaux oubliés" },
+    { key: "orphan", title: "Orphelins" },
+    { key: "hog", title: "Gros consommateurs (suspects)" },
+    { key: "desktop_service", title: "Applications et services" }
+];
+
+function formatSize(bytes) {
+    if (bytes >= 1024 * MB) return (bytes / (1024 * MB)).toFixed(1) + " Go";
+    return Math.round(bytes / MB) + " Mo";
+}
+
+function formatAge(seconds) {
+    if (seconds >= 86400) return Math.floor(seconds / 86400) + " j";
+    if (seconds >= 3600) return Math.floor(seconds / 3600) + " h";
+    if (seconds >= 60) return Math.floor(seconds / 60) + " min";
+    return seconds + " s";
+}
+
+class GhostProcessesApplet extends Applet.TextIconApplet {
+    constructor(metadata, orientation, panelHeight, instanceId) {
+        super(orientation, panelHeight, instanceId);
+
+        this.metadata = metadata;
+        this._timerId = 0;
+        this._scanning = false;
+        this._scanSeq = 0;          // séquencement : un résultat obsolète ne doit
+        this._appliedSeq = -1;      // jamais remplacer un résultat plus récent
+        this._destroyed = false;
+        this._last = null;
+        this._cancellable = null;
+
+        this.settings = new Settings.AppletSettings(this, UUID, instanceId);
+        ["show-label", "warn-mb", "refresh-seconds", "hog-mb",
+         "min-age-server", "min-age-orphan", "term-wait"].forEach((key) => {
+            this.settings.bind(key, key.replace(/-/g, "_"), () => this._onSettingsChanged());
+        });
+
+        this.set_applet_icon_symbolic_name("dialog-information");
+        this.set_applet_tooltip("Processus fantômes — analyse en cours…");
+
+        this.menuManager = new PopupMenu.PopupMenuManager(this);
+        this.menu = new Applet.AppletPopupMenu(this, orientation);
+        this.menuManager.addMenu(this.menu);
+
+        // Rafraîchissement à l'ouverture : c'est le moment où l'information
+        // doit être juste, plutôt que de scanner en permanence.
+        this.menu.connect("open-state-changed", (menu, open) => {
+            if (open) this._onMenuOpened();
+        });
+
+        this._buildMenu();
+        this._scan();
+        this._restartTimer();
+    }
+
+    // ---------------------------------------------------------------- menu
+
+    _buildMenu() {
+        this.menu.removeAll();
+
+        this._summary = new PopupMenu.PopupMenuItem("Analyse en cours…", { reactive: false });
+        this.menu.addMenuItem(this._summary);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._sections = {};
+        SECTIONS.forEach((def) => {
+            let sub = new PopupMenu.PopupSubMenuMenuItem(def.title);
+            sub.actor.hide();
+            this.menu.addMenuItem(sub);
+            this._sections[def.key] = sub;
+        });
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        let refresh = new PopupMenu.PopupIconMenuItem(
+            "Actualiser", "view-refresh", St.IconType.SYMBOLIC);
+        refresh.connect("activate", () => this._scan(true));
+        this.menu.addMenuItem(refresh);
+
+        let ignoredItem = new PopupMenu.PopupIconMenuItem(
+            "Gérer les exclusions…", "edit-clear", St.IconType.SYMBOLIC);
+        ignoredItem.connect("activate", () => {
+            GLib.spawn_command_line_async(
+                "xdg-open " + GLib.get_home_dir() + "/.config/ghost-processes");
+        });
+        this.menu.addMenuItem(ignoredItem);
+    }
+
+    _renderRow(row, sectionKey) {
+        let item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+
+        let box = new St.BoxLayout({ vertical: true, style: "padding: 2px 0;" });
+
+        let titleBox = new St.BoxLayout();
+        let label = new St.Label({
+            text: row.display_name,
+            style: row.confirmed ? "font-weight: bold;" : ""
+        });
+        titleBox.add(label);
+
+        let cost = new St.Label({
+            text: "   " + formatSize(row.cost),
+            style: row.confirmed
+                ? "color: #e07a5f; font-weight: bold;"
+                : "color: #999;"
+        });
+        titleBox.add(cost);
+        box.add(titleBox);
+
+        // Une ligne de contexte : le port et le projet sont ce qui permet de
+        // reconnaître le processus, pas son nom (« MainThread »).
+        let bits = [];
+        if (row.ports && row.ports.length)
+            bits.push("port " + row.ports.map((p) => p.port).join(", "));
+        if (row.project_name) bits.push(row.project_name);
+        bits.push("PID " + row.pid);
+        bits.push(formatAge(row.age));
+        if (row.swap > 0) bits.push("swap " + formatSize(row.swap));
+
+        box.add(new St.Label({
+            text: bits.join("  ·  "),
+            style: "font-size: 0.8em; color: #999;"
+        }));
+
+        box.add(new St.Label({
+            text: row.reasons.join(" · "),
+            style: "font-size: 0.75em; color: #777; font-style: italic;"
+        }));
+
+        item.addActor(box, { expand: true });
+
+        let killBtn = new St.Button({
+            child: new St.Icon({
+                icon_name: "window-close", icon_type: St.IconType.SYMBOLIC, icon_size: 16
+            }),
+            style: "padding: 4px;"
+        });
+        killBtn.connect("clicked", () => {
+            this.menu.close();
+            this._kill(row, false);
+            return Clutter.EVENT_STOP;
+        });
+        item.addActor(killBtn, { expand: false });
+
+        let ignoreBtn = new St.Button({
+            child: new St.Icon({
+                icon_name: "list-remove", icon_type: St.IconType.SYMBOLIC, icon_size: 16
+            }),
+            style: "padding: 4px;"
+        });
+        ignoreBtn.connect("clicked", () => {
+            this.menu.close();
+            this._ignore(row);
+            return Clutter.EVENT_STOP;
+        });
+        item.addActor(ignoreBtn, { expand: false });
+
+        return item;
+    }
+
+    _render(data) {
+        if (this._destroyed) return;
+
+        let total = data.totals.confirmed_bytes;
+        let count = data.totals.confirmed_count;
+
+        if (this.show_label && total > 0) {
+            this.set_applet_label(formatSize(total));
+        } else {
+            this.set_applet_label("");
+        }
+
+        this.set_applet_icon_symbolic_name(
+            count > 0 ? "dialog-warning" : "object-select");
+
+        let tip = count === 0
+            ? "Aucun processus fantôme détecté"
+            : count + " processus fantôme" + (count > 1 ? "s" : "")
+              + " — " + formatSize(total) + " récupérables";
+        if (!data.window_signal_ok)
+            tip += "\nSignal fenêtre indisponible : rien n'est confirmé.";
+        tip += "\nAnalyse en " + data.duration_ms + " ms";
+        this.set_applet_tooltip(tip);
+
+        this._summary.label.text = count === 0
+            ? "Rien à récupérer pour le moment"
+            : formatSize(total) + " récupérables sur " + count + " processus";
+
+        // Le contenu du menu n'est reconstruit que s'il est visible : inutile de
+        // fabriquer une douzaine d'acteurs Clutter toutes les 60 s pour personne.
+        if (!this.menu.isOpen) return;
+        this._renderRows(data);
+    }
+
+    _renderRows(data) {
+        SECTIONS.forEach((def) => {
+            let sub = this._sections[def.key];
+            sub.menu.removeAll();
+            let rows = data.sections[def.key] || [];
+            if (!rows.length) {
+                sub.actor.hide();
+                return;
+            }
+            sub.actor.show();
+            sub.label.text = def.title + "  (" + rows.length + ")";
+            rows.forEach((row) => sub.menu.addMenuItem(this._renderRow(row, def.key)));
+        });
+
+        if (!data.window_signal_ok) {
+            this._summary.label.text +=
+                "  — signal fenêtre indisponible, rien n'est confirmé";
+        }
+    }
+
+    _onMenuOpened() {
+        // Afficher immédiatement le dernier résultat connu, puis rafraîchir :
+        // le menu ne doit jamais s'ouvrir sur du vide.
+        if (this._last) this._renderRows(this._last);
+        this._scan();
+    }
+
+    // ---------------------------------------------------------------- scan
+
+    _helperArgs(extra) {
+        // argv, jamais une chaîne shell : les chemins de projet et les tokens
+        // passent en arguments.
+        let argv = ["python3", HELPER,
+            "--hog-mb", String(this.hog_mb),
+            "--min-age-server", String(this.min_age_server),
+            "--min-age-orphan", String(this.min_age_orphan)];
+        return extra ? argv.concat(extra) : argv.concat(["--json"]);
+    }
+
+    _runHelper(argv, onDone) {
+        let proc;
+        try {
+            proc = new Gio.Subprocess({
+                argv: argv,
+                flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            });
+            proc.init(null);
+        } catch (e) {
+            global.logError("[" + UUID + "] lancement du helper impossible : " + e);
+            onDone(null, String(e));
+            return null;
+        }
+
+        proc.communicate_utf8_async(null, null, (source, result) => {
+            if (this._destroyed) return;
+            let ok, stdout, stderr;
+            try {
+                [ok, stdout, stderr] = source.communicate_utf8_finish(result);
+            } catch (e) {
+                onDone(null, String(e));
+                return;
+            }
+            if (!stdout) {
+                onDone(null, stderr || "sortie vide");
+                return;
+            }
+            try {
+                onDone(JSON.parse(stdout), null);
+            } catch (e) {
+                onDone(null, "JSON illisible : " + e);
+            }
+        });
+        return proc;
+    }
+
+    _scan(force) {
+        // Pas de scans concurrents : ils se marcheraient dessus et coûteraient
+        // pour rien.
+        if (this._scanning && !force) return;
+        this._scanning = true;
+
+        let seq = ++this._scanSeq;
+        this._runHelper(this._helperArgs(null), (data, err) => {
+            this._scanning = false;
+            if (err || !data) {
+                global.logError("[" + UUID + "] analyse échouée : " + err);
+                this.set_applet_tooltip("Analyse impossible — voir les journaux");
+                this.set_applet_icon_symbolic_name("dialog-error");
+                return;
+            }
+            if (data.ok === false) {
+                this.set_applet_label("");
+                this.set_applet_icon_symbolic_name("dialog-error");
+                this.set_applet_tooltip(data.message || "Erreur du helper");
+                this._summary.label.text = data.message || "Erreur du helper";
+                return;
+            }
+            // Un résultat plus ancien ne doit jamais écraser un plus récent.
+            if (seq < this._appliedSeq) return;
+            this._appliedSeq = seq;
+            this._last = data;
+            this._render(data);
+        });
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    _kill(row, force) {
+        let args = this._helperArgs([
+            "--kill", String(row.pid),
+            "--token", row.kill_token,
+            "--wait", String(this.term_wait)
+        ]);
+        if (force) args.push("--force");
+
+        this._runHelper(args, (res, err) => {
+            if (err || !res) {
+                Main.notifyError("Processus fantômes",
+                    "Impossible d'arrêter " + row.display_name);
+                return;
+            }
+            if (!res.ok) {
+                this._notifyKillRefused(row, res.error);
+                return;
+            }
+            if (res.result === "still_alive") {
+                // Le SIGKILL revalide le token à son tour : entre les deux, le
+                // PID a pu être recyclé.
+                Main.notify("Processus fantômes",
+                    row.display_name + " (PID " + row.pid + ") résiste à l'arrêt propre. "
+                    + "Utilisez « Arrêt forcé » dans le menu pour insister.");
+                row._resisted = true;
+                this._forceCandidate = row;
+                this._scan(true);
+                return;
+            }
+            Main.notify("Processus fantômes",
+                row.display_name + " arrêté — " + formatSize(row.cost) + " libérés.");
+            this._scan(true);
+        });
+    }
+
+    _notifyKillRefused(row, error) {
+        let messages = {
+            token_mismatch: "Le processus a changé depuis l'analyse : arrêt refusé "
+                + "par sécurité. Actualisez puis réessayez.",
+            process_gone: "Le processus n'existe plus.",
+            blacklisted: "Ce processus est protégé et ne peut pas être arrêté.",
+            uid_mismatch: "Ce processus ne vous appartient pas.",
+            access_denied: "Permission refusée."
+        };
+        let key = String(error).split(":")[0];
+        Main.notifyError("Processus fantômes",
+            messages[key] || ("Arrêt refusé (" + error + ")"));
+        this._scan(true);
+    }
+
+    _ignore(row) {
+        // Portée « commande » : la signature est normalisée, donc elle survit à
+        // un changement de port aléatoire tout en distinguant deux process du
+        // même projet.
+        let args = this._helperArgs(["--ignore-add", row.ignore_signature]);
+        this._runHelper(args, (res, err) => {
+            if (err || !res || !res.ok) {
+                Main.notifyError("Processus fantômes", "Exclusion impossible");
+                return;
+            }
+            Main.notify("Processus fantômes",
+                row.display_name + " ne sera plus signalé.");
+            this._scan(true);
+        });
+    }
+
+    // ---------------------------------------------------------------- cycle de vie
+
+    _restartTimer() {
+        this._stopTimer();
+        let seconds = Math.max(30, this.refresh_seconds || 60);
+        this._timerId = Mainloop.timeout_add_seconds(seconds, () => {
+            if (this._destroyed) return false;
+            this._scan();
+            return true;   // relancer
+        });
+    }
+
+    _stopTimer() {
+        if (this._timerId) {
+            Mainloop.source_remove(this._timerId);
+            this._timerId = 0;
+        }
+    }
+
+    _onSettingsChanged() {
+        this._restartTimer();
+        this._scan(true);
+    }
+
+    on_applet_clicked() {
+        this.menu.toggle();
+    }
+
+    on_applet_removed_from_panel() {
+        // Sans ceci, chaque rechargement de Cinnamon empile un timer de plus.
+        this._destroyed = true;
+        this._stopTimer();
+        if (this.settings) this.settings.finalize();
+    }
+}
+
+function main(metadata, orientation, panelHeight, instanceId) {
+    return new GhostProcessesApplet(metadata, orientation, panelHeight, instanceId);
+}
