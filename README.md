@@ -124,3 +124,8 @@ port, dossier inaccessible, absence de `DISPLAY`.
   bouton d'exclusion.
 - Les seuils ont été calibrés sur un poste. Ils méritent un ajustement après
   quelques jours d'usage sur une machine différente.
+
+## Licence
+
+GPL-3.0 — voir [LICENSE](LICENSE). C'est la licence de Cinnamon lui-même et des
+applets du dépôt officiel Spices.

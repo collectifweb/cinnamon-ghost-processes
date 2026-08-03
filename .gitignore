@@ -7,3 +7,9 @@ venv/
 *.log
 *.swp
 .DS_Store
+
+# Notes de travail, volontairement hors du dépôt public
+/CLAUDE.md
+/AGENTS.md
+/tasks/
+/docs/archives/
