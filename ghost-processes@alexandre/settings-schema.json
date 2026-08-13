@@ -64,9 +64,42 @@
         "description": "Âge minimal d'un orphelin avant signalement"
     },
 
+    "head-containers": {
+        "type": "header",
+        "description": "Conteneurs Docker"
+    },
+    "scan-containers": {
+        "type": "checkbox",
+        "default": true,
+        "description": "Surveiller aussi les conteneurs Docker",
+        "tooltip": "Sans accès à Docker, rien n'est affiché et l'analyse continue normalement."
+    },
+    "container-idle": {
+        "type": "spinbutton",
+        "default": 14400,
+        "min": 300,
+        "max": 604800,
+        "step": 900,
+        "units": "secondes",
+        "description": "Inactivité avant de signaler un conteneur",
+        "dependency": "scan-containers",
+        "tooltip": "Un conteneur est inactif quand personne n'y est connecté et qu'il ne travaille pas. 14400 s = 4 heures."
+    },
+    "container-cpu-pct": {
+        "type": "spinbutton",
+        "default": 0.5,
+        "min": 0.1,
+        "max": 25,
+        "step": 0.1,
+        "units": "% d'un cœur",
+        "description": "Charge en dessous de laquelle un conteneur est au repos",
+        "dependency": "scan-containers",
+        "tooltip": "Une base de données de développement au repos tourne autour de 0,01 %. Un conteneur qui sert des requêtes dépasse largement 1 %."
+    },
+
     "head-kill": {
         "type": "header",
-        "description": "Arrêt des processus"
+        "description": "Arrêt des processus et conteneurs"
     },
     "term-wait": {
         "type": "spinbutton",

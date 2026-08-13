@@ -23,6 +23,7 @@ const MB = 1024 * 1024;
 const SECTIONS = [
     { key: "server", title: "Serveurs locaux oubliés" },
     { key: "orphan", title: "Orphelins" },
+    { key: "container", title: "Conteneurs Docker" },
     { key: "hog", title: "Gros consommateurs (suspects)" },
     { key: "desktop_service", title: "Applications et services" }
 ];
@@ -54,7 +55,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         ["show-label", "warn-mb", "refresh-seconds", "hog-mb",
-         "min-age-server", "min-age-orphan", "term-wait"].forEach((key) => {
+         "min-age-server", "min-age-orphan", "term-wait",
+         "scan-containers", "container-idle", "container-cpu-pct"].forEach((key) => {
             this.settings.bind(key, key.replace(/-/g, "_"), () => this._onSettingsChanged());
         });
 
@@ -136,7 +138,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         if (row.ports && row.ports.length)
             bits.push("port " + row.ports.map((p) => p.port).join(", "));
         if (row.project_name) bits.push(row.project_name);
-        bits.push("PID " + row.pid);
+        bits.push(row.container_id ? "conteneur " + row.short_id : "PID " + row.pid);
         bits.push(formatAge(row.age));
         if (row.swap > 0) bits.push("swap " + formatSize(row.swap));
 
@@ -154,7 +156,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         let killBtn = new St.Button({
             child: new St.Icon({
-                icon_name: "window-close", icon_type: St.IconType.SYMBOLIC, icon_size: 16
+                icon_name: row.container_id ? "media-playback-stop" : "window-close",
+                icon_type: St.IconType.SYMBOLIC, icon_size: 16
             }),
             style: "padding: 4px;"
         });
@@ -196,9 +199,10 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this.set_applet_icon_symbolic_name(
             count > 0 ? "dialog-warning" : "object-select");
 
+        // « fantôme » plutôt que « processus » : un conteneur en est un aussi.
         let tip = count === 0
-            ? "Aucun processus fantôme détecté"
-            : count + " processus fantôme" + (count > 1 ? "s" : "")
+            ? "Aucun fantôme détecté"
+            : count + " fantôme" + (count > 1 ? "s" : "")
               + " — " + formatSize(total) + " récupérables";
         if (!data.window_signal_ok)
             tip += "\nSignal fenêtre indisponible : rien n'est confirmé.";
@@ -207,7 +211,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         this._summary.label.text = count === 0
             ? "Rien à récupérer pour le moment"
-            : formatSize(total) + " récupérables sur " + count + " processus";
+            : formatSize(total) + " récupérables sur " + count
+              + " fantôme" + (count > 1 ? "s" : "");
 
         // Le contenu du menu n'est reconstruit que s'il est visible : inutile de
         // fabriquer une douzaine d'acteurs Clutter toutes les 60 s pour personne.
@@ -250,7 +255,10 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         let argv = ["python3", HELPER,
             "--hog-mb", String(this.hog_mb),
             "--min-age-server", String(this.min_age_server),
-            "--min-age-orphan", String(this.min_age_orphan)];
+            "--min-age-orphan", String(this.min_age_orphan),
+            "--container-idle", String(this.container_idle),
+            "--container-cpu-pct", String(this.container_cpu_pct)];
+        if (!this.scan_containers) argv.push("--no-containers");
         return extra ? argv.concat(extra) : argv.concat(["--json"]);
     }
 
@@ -323,6 +331,12 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     // ---------------------------------------------------------------- actions
 
     _kill(row, force) {
+        // Un conteneur ne s'arrête pas par un signal : `docker stop` laisse
+        // l'image et les volumes en place, l'arrêt est réversible.
+        if (row.container_id) {
+            this._stopContainer(row);
+            return;
+        }
         let args = this._helperArgs([
             "--kill", String(row.pid),
             "--token", row.kill_token,
@@ -357,6 +371,35 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         });
     }
 
+    _stopContainer(row) {
+        let args = this._helperArgs([
+            "--stop-container", row.container_id,
+            "--token", row.kill_token,
+            "--wait", String(this.term_wait)
+        ]);
+
+        this._runHelper(args, (res, err) => {
+            if (err || !res) {
+                Main.notifyError("Processus fantômes",
+                    "Impossible d'arrêter le conteneur " + row.display_name);
+                return;
+            }
+            if (!res.ok) {
+                this._notifyKillRefused(row, res.error);
+                return;
+            }
+            if (res.result === "already_gone") {
+                Main.notify("Processus fantômes",
+                    "Le conteneur " + row.display_name + " était déjà arrêté.");
+            } else {
+                Main.notify("Processus fantômes",
+                    "Conteneur " + row.display_name + " arrêté — "
+                    + formatSize(row.cost) + " libérés. Il peut être relancé.");
+            }
+            this._scan(true);
+        });
+    }
+
     _notifyKillRefused(row, error) {
         let messages = {
             token_mismatch: "Le processus a changé depuis l'analyse : arrêt refusé "
@@ -364,7 +407,9 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             process_gone: "Le processus n'existe plus.",
             blacklisted: "Ce processus est protégé et ne peut pas être arrêté.",
             uid_mismatch: "Ce processus ne vous appartient pas.",
-            access_denied: "Permission refusée."
+            access_denied: "Permission refusée.",
+            docker_unreachable: "Docker ne répond plus.",
+            inspect_illisible: "Réponse de Docker illisible."
         };
         let key = String(error).split(":")[0];
         Main.notifyError("Processus fantômes",

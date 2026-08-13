@@ -22,7 +22,10 @@ MB = 1024 * 1024
 HOUR = 3600
 
 CFG = {"hog_mb": 250.0, "prefilter_ratio": 0.5,
-       "min_age_server": 300.0, "min_age_orphan": 900.0}
+       "min_age_server": 300.0, "min_age_orphan": 900.0,
+       "containers": True, "container_idle": 4 * HOUR, "container_cpu_pct": 0.5}
+
+NO_IGNORE = {"commands": [], "projects": [], "once": []}
 
 
 def make(name, exe="", cwd="", argv=None, ports=None, ppid=100, rss=50 * MB,
@@ -251,6 +254,179 @@ class TestEdgeCases(unittest.TestCase):
     def test_normalisation_tronque_les_lignes_longues(self):
         argv = ["node"] + ["--flag%d" % i for i in range(50)]
         self.assertLessEqual(len(gs.normalize_cmdline(argv).split()), 12)
+
+
+class ContainerHarness(unittest.TestCase):
+    """Substitue Docker et les compteurs noyau par des fixtures.
+
+    Un conteneur ne se reproduit pas à la demande dans l'état voulu — inactif
+    depuis cinq jours, ou relancé à l'instant. Le cache d'activité est gardé en
+    mémoire pour que deux scans successifs se voient l'un l'autre.
+    """
+
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        self.containers = []
+        self.stats = {}
+        self.cache = None
+        self._saved = (gs.docker_containers, gs.cgroup_stats,
+                       gs.docker_request, gs._cache_read, gs._cache_write)
+        gs.docker_containers = lambda: self.containers
+        gs.cgroup_stats = lambda cid: self.stats.get(cid)
+        gs.docker_request = self._fake_request
+        gs._cache_read = lambda name, ttl: self.cache
+        gs._cache_write = self._fake_write
+
+    def tearDown(self):
+        (gs.docker_containers, gs.cgroup_stats, gs.docker_request,
+         gs._cache_read, gs._cache_write) = self._saved
+
+    def _fake_write(self, name, value):
+        self.cache = value
+
+    def _fake_request(self, method, path, timeout=1.5):
+        for entry in self.containers:
+            if entry["Id"] in path:
+                return 200, ('{"State": {"StartedAt": "%s", "Running": true}, '
+                             '"Id": "%s"}' % (entry["_started_iso"],
+                                              entry["Id"])).encode()
+        return 404, b""
+
+    def add(self, name, cid=None, started_ago=5 * 86400, cpu_sec=0.0,
+            ports=(3306,), mem=100 * MB, swap=0, project="djmtl_crm",
+            image="mariadb:11"):
+        cid = cid or (name * 8)[:64].ljust(64, "0")
+        started = self.NOW - started_ago
+        self.containers.append({
+            "Id": cid,
+            "Names": ["/" + name],
+            "Image": image,
+            "State": "running",
+            "Created": started,
+            "_started_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                          time.gmtime(started)),
+            "Labels": {"com.docker.compose.project": project,
+                       "com.docker.compose.project.working_dir":
+                           "/home/alexandre/%s" % project} if project else {},
+            "Ports": [{"PublicPort": p, "PrivatePort": 80, "Type": "tcp"}
+                      for p in ports],
+        })
+        self.stats[cid] = {"mem": mem, "swap": swap,
+                           "cpu_usec": int(cpu_sec * 1e6)}
+        return cid
+
+    def scan(self, busy_ports=(), ignored=None, now=None):
+        rows = gs.scan_containers(CFG, set(busy_ports), ignored or NO_IGNORE,
+                                  now or self.NOW)
+        return {r["name"]: r for r in rows}
+
+
+class TestContainerGhosts(ContainerHarness):
+    """Les conteneurs oubliés doivent être confirmés."""
+
+    def test_mariadb_de_projet_inactif_cinq_jours(self):
+        # Cas réel : djmtl_crm_mariadb, 19 s de processeur en 5 jours, personne
+        # connecté. Le `restart: always` ne l'innocente pas.
+        self.add("djmtl_crm_mariadb", cpu_sec=19.2, ports=(3309,),
+                 mem=13 * MB, swap=93 * MB)
+        row = self.scan()["djmtl_crm_mariadb"]
+        self.assertTrue(row["confirmed"])
+        self.assertGreaterEqual(row["idle_for"], 4 * HOUR)
+        self.assertEqual(row["mem"] + row["swap"], 106 * MB)
+
+    def test_conteneur_sans_port_publie_reste_visible(self):
+        # Un worker ne publie rien : seule la charge processeur le juge.
+        self.add("wp-env-cli", ports=(), cpu_sec=0.0)
+        row = self.scan()["wp-env-cli"]
+        self.assertTrue(row["confirmed"])
+        self.assertIn("aucun port publié", row["reasons"])
+
+
+class TestContainerFalsePositives(ContainerHarness):
+    """Ce qui sert ne doit jamais être confirmé."""
+
+    def test_conteneur_tout_juste_lance(self):
+        self.add("wp-env-wordpress", started_ago=120, cpu_sec=3.0)
+        row = self.scan()["wp-env-wordpress"]
+        self.assertFalse(row["confirmed"],
+                         "un conteneur lancé il y a 2 min n'est pas oublié")
+
+    def test_connexion_en_cours_annule_l_inactivite(self):
+        self.add("djmtl_crm_mariadb", cpu_sec=19.2, ports=(3309,))
+        row = self.scan(busy_ports=(3309,))["djmtl_crm_mariadb"]
+        self.assertFalse(row["confirmed"], "quelqu'un y est connecté")
+        self.assertEqual(row["idle_for"], 0.0)
+        self.assertIn("connexion en cours", row["reasons"])
+
+    def test_conteneur_qui_travaille_nest_pas_confirme(self):
+        # 5 jours d'existence mais 40 % d'un cœur en moyenne : il produit.
+        self.add("build-runner", cpu_sec=0.40 * 5 * 86400)
+        row = self.scan()["build-runner"]
+        self.assertFalse(row["confirmed"])
+        self.assertGreater(row["cpu_pct"], CFG["container_cpu_pct"])
+
+    def test_conteneur_relance_ne_herite_pas_de_son_passe(self):
+        """Le piège : compteur processeur remis à zéro, historique périmé.
+
+        Sans invalidation, un conteneur relancé à l'instant serait daté de son
+        ancien démarrage et déclaré inutilisé depuis des jours.
+        """
+        cid = self.add("djmtl_crm_mariadb", cpu_sec=19.2)
+        self.assertTrue(self.scan()["djmtl_crm_mariadb"]["confirmed"])
+
+        self.containers, self.stats = [], {}
+        self.add("djmtl_crm_mariadb", cid=cid, started_ago=90, cpu_sec=0.2)
+        row = self.scan()["djmtl_crm_mariadb"]
+        self.assertFalse(row["confirmed"],
+                         "il vient de redémarrer, son passé ne compte plus")
+        self.assertLess(row["idle_for"], 120)
+
+
+class TestContainerPlumbing(ContainerHarness):
+    def test_docker_absent_ne_casse_rien(self):
+        self.assertEqual(self.scan(), {})
+
+    def test_taux_mesure_entre_deux_relevés(self):
+        """Le compteur noyau est cumulatif : un seul relevé ne donne pas un taux."""
+        cid = self.add("worker", cpu_sec=0.0, started_ago=10 * HOUR)
+        self.scan()
+        self.stats[cid]["cpu_usec"] = int(60 * 1e6)     # 60 s de plus…
+        row = self.scan(now=self.NOW + 100)["worker"]   # …en 100 s
+        self.assertAlmostEqual(row["cpu_pct"], 60.0, delta=1.0)
+        self.assertFalse(row["confirmed"])
+
+    def test_exclusion_par_signature(self):
+        self.add("djmtl_crm_mariadb")
+        sig = self.scan()["djmtl_crm_mariadb"]["ignore_signature"]
+        ignored = {"commands": [sig], "projects": [], "once": []}
+        self.assertEqual(self.scan(ignored=ignored), {})
+
+    def test_signature_stable_malgre_le_suffixe_de_wp_env(self):
+        """wp-env recrée ses conteneurs : le nom change, le projet non."""
+        base = {"compose_project": "wp-env-lc_academie", "image": "wp:latest"}
+        a = gs.container_signature(dict(base, name="wp-env-lc_academie-1"))
+        b = gs.container_signature(dict(base, name="wp-env-lc_academie-2"))
+        self.assertEqual(a, b)
+
+    def test_cgroup_illisible_laisse_le_conteneur_liste(self):
+        cid = self.add("opaque")
+        del self.stats[cid]
+        row = self.scan()["opaque"]
+        self.assertEqual(row["mem"], 0)
+        self.assertIn("opaque", self.scan())
+
+    def test_ports_ipv4_et_ipv6_ne_comptent_qu_une_fois(self):
+        cid = self.add("web", ports=())
+        self.containers[0]["Ports"] = [
+            {"PublicPort": 8971, "PrivatePort": 80},
+            {"PublicPort": 8971, "PrivatePort": 80},
+        ]
+        self.assertEqual(self.scan()["web"]["ports"], [8971])
+
+    def test_token_change_si_le_conteneur_est_relance(self):
+        self.assertNotEqual(gs.container_token("abc", 1000.0),
+                            gs.container_token("abc", 2000.0))
 
 
 if __name__ == "__main__":

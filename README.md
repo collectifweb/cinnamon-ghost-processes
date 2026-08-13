@@ -1,8 +1,9 @@
 # Processus fantômes — applet Cinnamon
 
 Repère les applications de développement lancées puis oubliées : serveurs locaux
-sans fenêtre, orphelins dont le parent est mort, gros consommateurs invisibles.
-Affiche la mémoire réellement récupérable et permet de les arrêter en sécurité.
+sans fenêtre, orphelins dont le parent est mort, gros consommateurs invisibles,
+conteneurs Docker dont plus personne ne se sert. Affiche la mémoire réellement
+récupérable et permet de les arrêter en sécurité.
 
 ![Le compteur dans le panneau](docs/panneau.png)
 
@@ -35,10 +36,11 @@ Testé sur Linux Mint 22.3 / Cinnamon 6.6.
 
 Le compteur du panneau n'affiche que la mémoire des **fantômes confirmés** —
 jamais celle de vos applications de bureau ni de vos services. Le menu détaille
-quatre sections :
+cinq sections :
 
 - **Serveurs locaux oubliés** — port ouvert, lancé depuis un projet, sans fenêtre
 - **Orphelins** — parent mort, lancé depuis un projet
+- **Conteneurs Docker** — en marche, mais inutilisés depuis assez longtemps
 - **Gros consommateurs** — au-dessus du seuil, sans fenêtre : signalés comme *suspects*
 - **Applications et services** — affichés avec leur coût, jamais comptés au total
 
@@ -69,6 +71,35 @@ l'instance qui traîne tourne depuis un dossier de projet.
 Ne sont **jamais** listés : `cinnamon`, `Xorg`, `systemd`, les processus `crashpad`,
 les services du bureau, et l'applet lui-même.
 
+## Comment un conteneur est classé
+
+Un conteneur tourne sous root ou sous un compte de service, et n'a jamais de
+fenêtre. Les signaux qui servent aux processus ne disent donc rien de lui, et le
+scan des processus ne le voit même pas. Il a sa propre règle, fondée sur une seule
+idée : **un conteneur oublié est un conteneur dont plus personne ne se sert.**
+
+Deux mesures, instantanées et sans droits particuliers :
+
+- les connexions ouvertes vers ses ports publiés, lues dans `/proc/net/tcp`
+- sa charge processeur, relevée dans les compteurs du noyau
+
+Quand les deux restent à zéro pendant assez longtemps (4 h par défaut), le
+conteneur est signalé, et l'applet affiche depuis combien de temps il ne sert plus.
+Le compteur du processeur est cumulatif : le relevé précédent est donc conservé sur
+disque d'un scan à l'autre. Au premier scan, la moyenne depuis le démarrage sert de
+repli, et un conteneur dormant se repère sans attendre le scan suivant.
+
+La politique de redémarrage n'entre pas en compte. Un `restart: always` sur une base
+de données de développement est un confort, pas une déclaration d'intention : elle
+doit s'arrêter quand on ne travaille plus sur ce projet.
+
+La mémoire annoncée suit la même formule que `docker stats` (total du groupe moins
+le cache de fichiers inactif), pour que le chiffre corresponde à ce que vous lisez
+ailleurs.
+
+Sans Docker, sans droit d'accès à sa prise de communication, ou si le démon est
+éteint : rien n'est affiché et l'analyse se poursuit normalement.
+
 ## Sécurité de l'arrêt
 
 Chaque ligne porte un jeton d'identité incluant `create_time`. Sans lui, un serveur
@@ -85,10 +116,17 @@ derrière une confirmation distincte.
 Vérifié en conditions réelles : un jeton falsifié est refusé, et `cinnamon` reste
 refusé **même avec son jeton valide**.
 
+Un conteneur, lui, ne reçoit jamais de signal : il est arrêté par `docker stop`.
+L'opération est réversible. L'image et les volumes restent en place, le conteneur
+se relance. Son jeton mélange l'identifiant et l'heure de démarrage, et il est
+revalidé juste avant l'arrêt : entre l'analyse et le clic, le conteneur a pu être
+recréé sous le même nom.
+
 ## Réglages
 
 Clic droit sur l'applet → **Configurer**. Intervalle d'analyse (60 s par défaut),
-seuil « gros consommateur », âges minimaux, délai avant arrêt forcé.
+seuil « gros consommateur », âges minimaux, délai avant arrêt forcé, surveillance
+des conteneurs et durée d'inactivité qui les fait remonter.
 
 Une analyse coûte environ 0,25 s. Le menu est de toute façon rafraîchi à chaque
 ouverture, quel que soit l'intervalle.
@@ -111,9 +149,10 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-27 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+40 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
-port, dossier inaccessible, absence de `DISPLAY`.
+port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
+conteneur en cours d'utilisation, Docker absent.
 
 ## Limites connues
 
@@ -124,6 +163,11 @@ port, dossier inaccessible, absence de `DISPLAY`.
   bouton d'exclusion.
 - Les seuils ont été calibrés sur un poste. Ils méritent un ajustement après
   quelques jours d'usage sur une machine différente.
+- Un conteneur qui travaille sans que personne s'y connecte (une tâche de fond, un
+  traitement par lots) est signalé une fois son travail terminé. C'est voulu. En
+  revanche, un conteneur dont l'activité est trop discrète pour dépasser le seuil
+  de charge peut remonter à tort : le seuil se règle, et le bouton d'exclusion
+  reste disponible.
 
 ## Licence
 

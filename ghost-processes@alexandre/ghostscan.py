@@ -16,10 +16,12 @@ pour tous. memory_info() coûte 3,5 ms au total. D'où l'appel tardif et ciblé.
 """
 
 import argparse
+import calendar
 import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -150,6 +152,177 @@ def _cache_write(name, value):
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+# --------------------------------------------------------------------------
+# Conteneurs Docker
+#
+# Un conteneur tourne sous root ou sous un compte de service : collect() ne le
+# voit jamais, et ses signaux habituels ne veulent rien dire (pas de fenêtre par
+# construction, pas de .desktop, cwd sans rapport avec le poste). D'où une source
+# séparée, avec sa propre règle : un conteneur oublié est un conteneur dont plus
+# personne ne se sert.
+# --------------------------------------------------------------------------
+
+DOCKER_SOCKETS = (
+    "/var/run/docker.sock",
+    "/run/user/%d/docker.sock" % os.getuid(),          # installation rootless
+    os.path.expanduser("~/.docker/run/docker.sock"),   # Docker Desktop
+)
+
+# Emplacements du suivi noyau d'un conteneur, du plus courant au plus rare.
+CGROUP_PATTERNS = (
+    "/sys/fs/cgroup/system.slice/docker-%s.scope",  # cgroup v2 piloté par systemd
+    "/sys/fs/cgroup/docker/%s",                     # cgroup v2 sans systemd
+    "/sys/fs/cgroup/memory/docker/%s",              # cgroup v1
+)
+
+CONTAINER_ACTIVITY_CACHE = "containers.json"
+CONTAINER_ACTIVITY_TTL = 7 * 86400
+
+
+def _http_over_unix(sock_path, method, path, timeout):
+    """Requête HTTP minimale sur une prise Unix. Retourne (code, en-têtes, corps).
+
+    Volontairement sans dépendance : la commande `docker` coûte un fork complet,
+    et le SDK Python n'est pas installé sur le poste. Mesuré à 0,6 ms.
+    """
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+        req = ("%s %s HTTP/1.1\r\nHost: docker\r\nAccept: application/json\r\n"
+               "Connection: close\r\n\r\n" % (method, path))
+        sock.sendall(req.encode("utf-8"))
+        chunks = []
+        while True:
+            block = sock.recv(65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        sock.close()
+
+    head, _, body = b"".join(chunks).partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    if not lines or not lines[0].startswith(b"HTTP/"):
+        raise ValueError("réponse HTTP illisible")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(b":")
+        if sep:
+            headers[key.strip().lower().decode("latin-1")] = value.strip().decode("latin-1")
+    return status, headers, body
+
+
+def _dechunk(body):
+    out = bytearray()
+    while body:
+        line, sep, rest = body.partition(b"\r\n")
+        if not sep:
+            break
+        try:
+            size = int(line.split(b";")[0], 16)
+        except ValueError:
+            return bytes(body)
+        if size == 0:
+            break
+        out += rest[:size]
+        body = rest[size + 2:]
+    return bytes(out)
+
+
+def docker_request(method, path, timeout=1.5):
+    """Interroge le démon Docker. Retourne (code, corps), ou (None, b"") s'il est
+    hors d'atteinte : démon éteint, ou compte sans accès à la prise."""
+    for sock_path in DOCKER_SOCKETS:
+        try:
+            if not os.path.exists(sock_path):
+                continue
+            status, headers, body = _http_over_unix(sock_path, method, path, timeout)
+        except (OSError, ValueError, IndexError):
+            continue
+        if headers.get("transfer-encoding", "").lower() == "chunked":
+            body = _dechunk(body)
+        return status, body
+    return None, b""
+
+
+def docker_containers():
+    """Conteneurs en cours d'exécution, ou liste vide si Docker est indisponible."""
+    status, body = docker_request("GET", "/v1.41/containers/json")
+    if status != 200:
+        return []
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _read_int(path):
+    try:
+        with open(path, "rb") as fh:
+            return int(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def cgroup_stats(cid):
+    """Mémoire et processeur cumulé d'un conteneur, lus dans les compteurs noyau.
+
+    La mémoire suit la formule de `docker stats` — total moins le cache de fichiers
+    inactif — pour que le chiffre affiché soit celui qu'Alexandre voit ailleurs.
+    """
+    for pattern in CGROUP_PATTERNS:
+        base = pattern % cid
+        if not os.path.isdir(base):
+            continue
+        current = _read_int(os.path.join(base, "memory.current"))
+        inactive = 0
+        try:
+            with open(os.path.join(base, "memory.stat"), "rb") as fh:
+                for line in fh:
+                    if line.startswith(b"inactive_file "):
+                        inactive = int(line.split()[1])
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        cpu_usec = 0
+        try:
+            with open(os.path.join(base, "cpu.stat"), "rb") as fh:
+                for line in fh:
+                    if line.startswith(b"usage_usec "):
+                        cpu_usec = int(line.split()[1])
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        return {
+            "mem": max(0, current - inactive),
+            "swap": _read_int(os.path.join(base, "memory.swap.current")),
+            "cpu_usec": cpu_usec,
+        }
+    return None
+
+
+def container_token(cid, started_at):
+    """Signature d'arrêt. `started_at` distingue un conteneur recréé entre le scan
+    et le clic : même identifiant court, mais ce n'est plus la même instance."""
+    return hashlib.sha256(
+        ("%s|%s" % (cid, started_at)).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def container_signature(row):
+    """Signature d'exclusion, stable entre deux lancements.
+
+    Ancrée sur le projet compose plutôt que sur le nom du conteneur : wp-env
+    recrée ses conteneurs avec un suffixe numérique qui change.
+    """
+    anchor = row["compose_project"] or row["name"]
+    return hashlib.sha256(
+        ("docker|%s|%s" % (anchor, row["image"])).encode("utf-8", "replace")
+    ).hexdigest()[:32]
 
 
 # --------------------------------------------------------------------------
@@ -486,15 +659,24 @@ def has_window_in_tree(pid, procs, wins):
 
 
 def listening_ports():
+    """Ports en écoute par PID, et ports locaux ayant au moins une connexion établie.
+
+    Les deux se lisent dans la même passe : net_connections() parcourt déjà
+    /proc/net/tcp en entier, le repayer pour les connexions établies serait du
+    gaspillage. Les ports occupés servent à savoir si un conteneur est utilisé.
+    """
     ports = {}
+    busy = set()
     try:
         for conn in psutil.net_connections(kind="tcp"):
             if conn.status == psutil.CONN_LISTEN and conn.pid:
                 ports.setdefault(conn.pid, []).append(
                     {"ip": conn.laddr.ip, "port": conn.laddr.port})
+            elif conn.status == psutil.CONN_ESTABLISHED and conn.laddr:
+                busy.add(conn.laddr.port)
     except (psutil.Error, OSError):
         pass
-    return ports
+    return ports, busy
 
 
 def scan(cfg):
@@ -504,7 +686,7 @@ def scan(cfg):
 
     wins, window_ok = window_pids()
     procs = collect(uid)
-    ports = listening_ports()
+    ports, busy_ports = listening_ports()
     service_pids = systemd_user_service_pids()
     desktop_bins = desktop_app_binaries()
     ignored = load_ignored()
@@ -604,7 +786,143 @@ def scan(cfg):
 
     entries = [i for i in candidates if i["category"]]
     entries.sort(key=lambda i: -(i["uss"] + i["swap"]))
-    return build_output(entries, window_ok, started, cfg)
+
+    containers = (scan_containers(cfg, busy_ports, ignored, now)
+                  if cfg["containers"] else [])
+    return build_output(entries, containers, window_ok, started, cfg)
+
+
+def _parse_iso(stamp):
+    """Horodatage Docker (ISO 8601 UTC, jusqu'à 9 décimales) en secondes Unix."""
+    try:
+        return float(calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S")))
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def human_duration(seconds):
+    seconds = int(seconds)
+    if seconds >= 86400:
+        return "%d j" % (seconds // 86400)
+    if seconds >= 3600:
+        return "%d h" % (seconds // 3600)
+    if seconds >= 60:
+        return "%d min" % (seconds // 60)
+    return "%d s" % seconds
+
+
+def container_reasons(row):
+    reasons = []
+    if row["ports"]:
+        reasons.append("publie le port %s"
+                       % ", ".join(str(p) for p in row["ports"][:3]))
+    else:
+        reasons.append("aucun port publié")
+    if row["compose_project"]:
+        reasons.append("projet %s" % row["compose_project"])
+    reasons.append("démarré il y a %s" % human_duration(row["age"]))
+    if row["connected"]:
+        reasons.append("connexion en cours")
+    elif row["idle_for"] >= 60:
+        reasons.append("inutilisé depuis %s" % human_duration(row["idle_for"]))
+    reasons.append("%.2f %% de processeur" % row["cpu_pct"])
+    return reasons
+
+
+def scan_containers(cfg, busy_ports, ignored, now):
+    """Conteneurs Docker oubliés.
+
+    Une seule règle, conjonctive : le conteneur tourne, personne n'y est connecté,
+    et sa charge processeur reste sous le seuil depuis assez longtemps. La politique
+    de redémarrage n'entre pas en compte — `restart: always` sur une base de données
+    de développement est un confort, pas une déclaration d'intention.
+    """
+    containers = docker_containers()
+    if not containers:
+        return []
+
+    previous = _cache_read(CONTAINER_ACTIVITY_CACHE, CONTAINER_ACTIVITY_TTL) or {}
+    fresh = {}
+    rows = []
+
+    for entry in containers:
+        cid = entry.get("Id") or ""
+        if not cid or entry.get("State") != "running":
+            continue
+
+        stats = cgroup_stats(cid)
+        cpu_usec = stats["cpu_usec"] if stats else 0
+
+        # StartedAt plutôt que Created : un conteneur relancé a un compteur
+        # processeur remis à zéro, et le dater de sa création ferait conclure à
+        # une longue inactivité alors qu'il vient de démarrer.
+        started_at = 0.0
+        status, body = docker_request("GET", "/v1.41/containers/%s/json" % cid)
+        if status == 200:
+            try:
+                started_at = _parse_iso(json.loads(body)["State"]["StartedAt"])
+            except (ValueError, KeyError, TypeError):
+                started_at = 0.0
+        if not started_at:
+            started_at = float(entry.get("Created") or now)
+        age = max(1.0, now - started_at)
+
+        labels = entry.get("Labels") or {}
+        names = entry.get("Names") or []
+        row = {
+            "id": cid,
+            "short_id": cid[:12],
+            "name": names[0].lstrip("/") if names else cid[:12],
+            "image": entry.get("Image") or "",
+            "compose_project": labels.get("com.docker.compose.project"),
+            "project_dir": labels.get("com.docker.compose.project.working_dir"),
+            # IPv4 et IPv6 donnent deux entrées pour la même publication.
+            "ports": sorted({p["PublicPort"] for p in (entry.get("Ports") or [])
+                             if p.get("PublicPort")}),
+            "mem": stats["mem"] if stats else 0,
+            "swap": stats["swap"] if stats else 0,
+            "age": age,
+        }
+        row["ignore_signature"] = container_signature(row)
+        if row["ignore_signature"] in ignored["commands"]:
+            continue
+        if row["project_dir"] and row["project_dir"] in ignored["projects"]:
+            continue
+
+        record = previous.get(cid) or {}
+        if record.get("started") != started_at:
+            record = {}          # conteneur relancé : l'historique ne vaut plus
+
+        connected = any(p in busy_ports for p in row["ports"])
+        last_at, last_cpu = record.get("at"), record.get("cpu")
+        if last_at and last_cpu is not None and now > last_at and cpu_usec >= last_cpu:
+            rate = (cpu_usec - last_cpu) / 1e6 / (now - last_at)
+        else:
+            # Premier relevé : le compteur est cumulatif, la moyenne depuis le
+            # démarrage sert de repli. Un conteneur qui n'a jamais rien fait est
+            # ainsi repérable dès le premier scan, sans attendre le suivant.
+            rate = (cpu_usec / 1e6) / age
+        working = rate * 100.0 >= cfg["container_cpu_pct"]
+
+        busy_at = record.get("busy_at")
+        if busy_at is None:
+            busy_at = now if working else started_at
+        if connected or working:
+            busy_at = now
+
+        row["cpu_pct"] = round(rate * 100.0, 3)
+        row["connected"] = connected
+        row["idle_for"] = max(0.0, now - busy_at)
+        row["confirmed"] = row["idle_for"] >= cfg["container_idle"]
+        row["kill_token"] = container_token(cid, started_at)
+        row["reasons"] = container_reasons(row)
+        rows.append(row)
+        fresh[cid] = {"cpu": cpu_usec, "at": now, "busy_at": busy_at,
+                      "started": started_at}
+
+    _cache_write(CONTAINER_ACTIVITY_CACHE, fresh)
+    rows.sort(key=lambda r: -(r["mem"] + r["swap"]))
+    return rows
 
 
 def classify(info, cfg, window_ok):
@@ -671,8 +989,9 @@ def classify(info, cfg, window_ok):
         + (1 if not info["visible"] else 0) + (1 if info["age"] > 7200 else 0))
 
 
-def build_output(entries, window_ok, started, cfg):
-    sections = {"server": [], "orphan": [], "hog": [], "desktop_service": []}
+def build_output(entries, containers, window_ok, started, cfg):
+    sections = {"server": [], "orphan": [], "hog": [], "desktop_service": [],
+                "container": []}
     groups = {}
 
     for info in entries:
@@ -712,6 +1031,48 @@ def build_output(entries, window_ok, started, cfg):
             grp["cost"] += row["cost"]
             grp["pids"].append(info["pid"])
             grp["ports"].extend(p["port"] for p in info["ports"])
+
+    # Le signal fenêtre ne gouverne pas les conteneurs : ils n'en ont jamais par
+    # construction. Sans wmctrl, ils restent donc confirmables — la prudence de
+    # l'invariant 5 n'a pas d'objet ici.
+    for row in containers:
+        crow = {
+            "container_id": row["id"],
+            "short_id": row["short_id"],
+            "pid": 0,
+            "name": row["name"],
+            "display_name": row["name"],
+            "image": row["image"],
+            "project": row["project_dir"],
+            "project_name": row["compose_project"],
+            "cwd": row["project_dir"] or "",
+            "exe": "",
+            "cmdline": row["image"],
+            "ports": [{"ip": "", "port": p} for p in row["ports"]],
+            "rss": row["mem"], "uss": row["mem"], "pss": row["mem"],
+            "swap": row["swap"],
+            "cost": row["mem"] + row["swap"],
+            "age": int(row["age"]),
+            "idle_for": int(row["idle_for"]),
+            "cpu_pct": row["cpu_pct"],
+            "connected": row["connected"],
+            "category": "container",
+            "confirmed": row["confirmed"],
+            "score": 0,
+            "reasons": row["reasons"],
+            "kill_token": row["kill_token"],
+            "ignore_signature": row["ignore_signature"],
+        }
+        sections["container"].append(crow)
+        if crow["confirmed"]:
+            key = row["project_dir"] or ("container:%s" % row["short_id"])
+            grp = groups.setdefault(key, {
+                "key": key,
+                "label": row["compose_project"] or row["name"],
+                "cost": 0, "pids": [], "ports": [],
+            })
+            grp["cost"] += crow["cost"]
+            grp["ports"].extend(row["ports"])
 
     confirmed = [r for s in sections.values() for r in s if r["confirmed"]]
     total = sum(r["cost"] for r in confirmed)
@@ -803,6 +1164,44 @@ def do_kill(pid, token, force, wait):
     return {"ok": True, "pid": pid, "signal": sig, "result": "terminated"}
 
 
+def do_stop_container(cid, token, wait):
+    """Arrête un conteneur par `docker stop`, jamais par un signal.
+
+    L'opération est réversible : l'image et les volumes restent, le conteneur se
+    relance. Le token est revalidé juste avant, comme pour un processus — entre le
+    scan et le clic, le conteneur a pu être recréé sous le même nom.
+    """
+    status, body = docker_request("GET", "/v1.41/containers/%s/json" % cid)
+    if status is None:
+        return {"ok": False, "error": "docker_unreachable", "container": cid}
+    if status == 404:
+        return {"ok": True, "container": cid, "result": "already_gone"}
+    if status != 200:
+        return {"ok": False, "error": "docker_status_%d" % status, "container": cid}
+    try:
+        detail = json.loads(body)
+        started_at = _parse_iso(detail["State"]["StartedAt"])
+        running = bool(detail["State"].get("Running"))
+    except (ValueError, KeyError, TypeError):
+        return {"ok": False, "error": "inspect_illisible", "container": cid}
+
+    if not running:
+        return {"ok": True, "container": cid, "result": "already_gone"}
+    if container_token(detail.get("Id") or cid, started_at) != token:
+        return {"ok": False, "error": "token_mismatch", "container": cid}
+
+    status, _ = docker_request(
+        "POST", "/v1.41/containers/%s/stop?t=%d" % (cid, int(wait)),
+        timeout=int(wait) + 5)
+    if status in (204, 304):
+        return {"ok": True, "container": cid, "result": "stopped"}
+    if status == 404:
+        return {"ok": True, "container": cid, "result": "already_gone"}
+    if status is None:
+        return {"ok": False, "error": "docker_unreachable", "container": cid}
+    return {"ok": False, "error": "stop_status_%d" % status, "container": cid}
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
@@ -824,7 +1223,21 @@ def main():
     ap.add_argument("--prefilter-ratio", type=float, default=0.5)
     ap.add_argument("--min-age-server", type=float, default=300.0)
     ap.add_argument("--min-age-orphan", type=float, default=900.0)
+    ap.add_argument("--stop-container", metavar="ID")
+    ap.add_argument("--container-idle", type=float, default=14400.0,
+                    help="inactivité avant de signaler un conteneur (défaut 4 h)")
+    ap.add_argument("--container-cpu-pct", type=float, default=0.5,
+                    help="charge sous laquelle un conteneur est jugé au repos")
+    ap.add_argument("--no-containers", action="store_true",
+                    help="ne pas interroger Docker")
     args = ap.parse_args()
+
+    if args.stop_container:
+        if not args.token:
+            out({"ok": False, "error": "token_required"})
+            return
+        out(do_stop_container(args.stop_container, args.token, args.wait))
+        return
 
     if args.kill is not None:
         if not args.token:
@@ -863,6 +1276,9 @@ def main():
         "prefilter_ratio": args.prefilter_ratio,
         "min_age_server": args.min_age_server,
         "min_age_orphan": args.min_age_orphan,
+        "containers": not args.no_containers,
+        "container_idle": args.container_idle,
+        "container_cpu_pct": args.container_cpu_pct,
     }
     result = scan(cfg)
 
@@ -879,20 +1295,24 @@ def out(obj):
 
 def render(res):
     titles = {"server": "SERVEURS LOCAUX", "orphan": "ORPHELINS",
-              "hog": "GLOUTONS (suspects)", "desktop_service": "APPS / SERVICES"}
+              "hog": "GLOUTONS (suspects)", "desktop_service": "APPS / SERVICES",
+              "container": "CONTENEURS DOCKER"}
     print("Scan en %.1f ms — signal fenêtre : %s"
           % (res["duration_ms"], "ok" if res["window_signal_ok"] else "INDISPONIBLE"))
-    print("Récupérable (confirmés) : %.0f Mo sur %d process\n"
-          % (res["totals"]["confirmed_bytes"] / MB, res["totals"]["confirmed_count"]))
-    for key in ("server", "orphan", "hog", "desktop_service"):
+    count = res["totals"]["confirmed_count"]
+    print("Récupérable (confirmés) : %.0f Mo sur %d fantôme%s\n"
+          % (res["totals"]["confirmed_bytes"] / MB, count, "s" if count > 1 else ""))
+    for key in ("server", "orphan", "container", "hog", "desktop_service"):
         rows = res["sections"][key]
         if not rows:
             continue
         print("=== %s (%d) ===" % (titles[key], len(rows)))
         for r in rows:
             flag = "CONFIRME" if r["confirmed"] else "suspect "
-            print("  [%s] %-28s pid=%-7d %6.0f Mo (uss %.0f + swap %.0f)"
-                  % (flag, r["display_name"][:28], r["pid"], r["cost"] / MB,
+            ident = ("id=%s" % r["short_id"] if key == "container"
+                     else "pid=%d" % r["pid"])
+            print("  [%s] %-30s %-16s %6.0f Mo (uss %.0f + swap %.0f)"
+                  % (flag, r["display_name"][:30], ident, r["cost"] / MB,
                      r["uss"] / MB, r["swap"] / MB))
             print("           %s" % " · ".join(r["reasons"]))
         print()
