@@ -33,6 +33,13 @@ function formatSize(bytes) {
     return Math.round(bytes / MB) + " Mo";
 }
 
+function describeDocker(state) {
+    if (!state || !state.enabled) return "surveillance désactivée";
+    if (!state.available) return "injoignable";
+    if (state.watched === 0) return "aucun conteneur en cours";
+    return state.watched + " conteneur" + (state.watched > 1 ? "s surveillés" : " surveillé");
+}
+
 function formatAge(seconds) {
     if (seconds >= 86400) return Math.floor(seconds / 86400) + " j";
     if (seconds >= 3600) return Math.floor(seconds / 3600) + " h";
@@ -206,6 +213,9 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
               + " — " + formatSize(total) + " récupérables";
         if (!data.window_signal_ok)
             tip += "\nSignal fenêtre indisponible : rien n'est confirmé.";
+        // Sans cette ligne, « aucun conteneur » et « Docker en panne » donnent le
+        // même écran vide, et rien ne dit si la surveillance tourne encore.
+        tip += "\nDocker : " + describeDocker(data.docker);
         tip += "\nAnalyse en " + data.duration_ms + " ms";
         this.set_applet_tooltip(tip);
 

@@ -100,6 +100,12 @@ ailleurs.
 Sans Docker, sans droit d'accès à sa prise de communication, ou si le démon est
 éteint : rien n'est affiché et l'analyse se poursuit normalement.
 
+La section disparaît du menu quand elle est vide, comme les autres. Pour savoir si
+la surveillance tourne encore, l'infobulle de l'applet l'indique au survol :
+« 6 conteneurs surveillés », « aucun conteneur en cours » ou « injoignable ». Sans
+cette ligne, une machine au repos et une fonction en panne donnent le même écran
+vide.
+
 ## Sécurité de l'arrêt
 
 Chaque ligne porte un jeton d'identité incluant `create_time`. Sans lui, un serveur
@@ -149,7 +155,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-40 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+43 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent.

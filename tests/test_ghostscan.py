@@ -319,7 +319,7 @@ class ContainerHarness(unittest.TestCase):
     def scan(self, busy_ports=(), ignored=None, now=None):
         rows = gs.scan_containers(CFG, set(busy_ports), ignored or NO_IGNORE,
                                   now or self.NOW)
-        return {r["name"]: r for r in rows}
+        return {r["name"]: r for r in (rows or [])}
 
 
 class TestContainerGhosts(ContainerHarness):
@@ -384,8 +384,37 @@ class TestContainerFalsePositives(ContainerHarness):
 
 
 class TestContainerPlumbing(ContainerHarness):
-    def test_docker_absent_ne_casse_rien(self):
+    def test_aucun_conteneur_ne_casse_rien(self):
         self.assertEqual(self.scan(), {})
+
+    def test_docker_injoignable_se_distingue_de_zero_conteneur(self):
+        """Les deux cas donnent un menu vide : l'infobulle doit les séparer.
+
+        Sans cette distinction, rien ne dit à l'utilisateur si la surveillance
+        tourne encore ou si elle est tombée.
+        """
+        gs.docker_containers = lambda: None
+        self.assertIsNone(gs.scan_containers(CFG, set(), NO_IGNORE, self.NOW))
+        panne = gs.docker_state(CFG, None)
+        self.assertTrue(panne["enabled"])
+        self.assertFalse(panne["available"])
+
+        gs.docker_containers = lambda: []
+        repos = gs.docker_state(CFG, gs.scan_containers(CFG, set(), NO_IGNORE,
+                                                        self.NOW))
+        self.assertTrue(repos["available"], "Docker répond, il n'y a rien à voir")
+        self.assertEqual(repos["watched"], 0)
+
+    def test_surveillance_desactivee(self):
+        cfg = dict(CFG, containers=False)
+        self.assertFalse(gs.docker_state(cfg, None)["enabled"])
+
+    def test_conteneurs_comptes_dans_l_infobulle(self):
+        self.add("a", cid="a" * 64)
+        self.add("b", cid="b" * 64)
+        state = gs.docker_state(CFG, gs.scan_containers(CFG, set(), NO_IGNORE,
+                                                        self.NOW))
+        self.assertEqual(state["watched"], 2)
 
     def test_taux_mesure_entre_deux_relevés(self):
         """Le compteur noyau est cumulatif : un seul relevé ne donne pas un taux."""

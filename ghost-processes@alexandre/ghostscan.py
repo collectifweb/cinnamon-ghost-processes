@@ -250,15 +250,20 @@ def docker_request(method, path, timeout=1.5):
 
 
 def docker_containers():
-    """Conteneurs en cours d'exécution, ou liste vide si Docker est indisponible."""
+    """Conteneurs en cours d'exécution, ou None si Docker est hors d'atteinte.
+
+    None et liste vide veulent dire deux choses différentes : « la surveillance ne
+    fonctionne pas » et « elle fonctionne, il n'y a rien à signaler ». L'applet
+    doit pouvoir les distinguer, sans quoi l'absence d'affichage est ambiguë.
+    """
     status, body = docker_request("GET", "/v1.41/containers/json")
     if status != 200:
-        return []
+        return None
     try:
         data = json.loads(body)
     except ValueError:
-        return []
-    return data if isinstance(data, list) else []
+        return None
+    return data if isinstance(data, list) else None
 
 
 def _read_int(path):
@@ -792,6 +797,19 @@ def scan(cfg):
     return build_output(entries, containers, window_ok, started, cfg)
 
 
+def docker_state(cfg, containers):
+    """Ce que l'applet affiche au survol : la surveillance tourne-t-elle, et sur quoi ?
+
+    Sans cela, « aucun conteneur » et « Docker injoignable » produisent le même
+    écran vide, et rien ne distingue une machine au repos d'une fonction en panne.
+    """
+    if not cfg["containers"]:
+        return {"enabled": False, "available": False, "watched": 0}
+    if containers is None:
+        return {"enabled": True, "available": False, "watched": 0}
+    return {"enabled": True, "available": True, "watched": len(containers)}
+
+
 def _parse_iso(stamp):
     """Horodatage Docker (ISO 8601 UTC, jusqu'à 9 décimales) en secondes Unix."""
     try:
@@ -838,6 +856,8 @@ def scan_containers(cfg, busy_ports, ignored, now):
     de développement est un confort, pas une déclaration d'intention.
     """
     containers = docker_containers()
+    if containers is None:
+        return None
     if not containers:
         return []
 
@@ -1035,7 +1055,7 @@ def build_output(entries, containers, window_ok, started, cfg):
     # Le signal fenêtre ne gouverne pas les conteneurs : ils n'en ont jamais par
     # construction. Sans wmctrl, ils restent donc confirmables — la prudence de
     # l'invariant 5 n'a pas d'objet ici.
-    for row in containers:
+    for row in (containers or []):
         crow = {
             "container_id": row["id"],
             "short_id": row["short_id"],
@@ -1082,6 +1102,7 @@ def build_output(entries, containers, window_ok, started, cfg):
         "generated_at": time.time(),
         "duration_ms": round((time.time() - started) * 1000, 1),
         "window_signal_ok": window_ok,
+        "docker": docker_state(cfg, containers),
         "config": cfg,
         "totals": {
             "confirmed_bytes": total,
@@ -1293,6 +1314,17 @@ def out(obj):
     sys.stdout.write("\n")
 
 
+def describe_docker(state):
+    if not state["enabled"]:
+        return "surveillance désactivée"
+    if not state["available"]:
+        return "injoignable"
+    n = state["watched"]
+    if n == 0:
+        return "aucun conteneur en cours"
+    return "%d conteneur%s surveillé%s" % (n, "s" if n > 1 else "", "s" if n > 1 else "")
+
+
 def render(res):
     titles = {"server": "SERVEURS LOCAUX", "orphan": "ORPHELINS",
               "hog": "GLOUTONS (suspects)", "desktop_service": "APPS / SERVICES",
@@ -1300,8 +1332,9 @@ def render(res):
     print("Scan en %.1f ms — signal fenêtre : %s"
           % (res["duration_ms"], "ok" if res["window_signal_ok"] else "INDISPONIBLE"))
     count = res["totals"]["confirmed_count"]
-    print("Récupérable (confirmés) : %.0f Mo sur %d fantôme%s\n"
+    print("Récupérable (confirmés) : %.0f Mo sur %d fantôme%s"
           % (res["totals"]["confirmed_bytes"] / MB, count, "s" if count > 1 else ""))
+    print("Docker : %s\n" % describe_docker(res["docker"]))
     for key in ("server", "orphan", "container", "hog", "desktop_service"):
         rows = res["sections"][key]
         if not rows:
