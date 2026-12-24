@@ -590,6 +590,29 @@ class TestContainerPlumbing(ContainerHarness):
     def test_aucun_conteneur_ne_casse_rien(self):
         self.assertEqual(self.scan(), {})
 
+    def test_fenetre_courte_ne_compte_pas_un_pic(self):
+        # Menu ouvert, puis clic sur « Arrêter » 3 s plus tard : deux analyses.
+        # Un contrôle de santé de 30 ms y fait 1 %, au-dessus du seuil de 0,5 %,
+        # alors qu'il pèse 0,05 % sur la minute pour laquelle le seuil est fait.
+        # Compté, il refuserait l'arrêt et effacerait 5 jours d'inactivité.
+        cid = self.add("db", cpu_sec=1.0)
+        self.assertTrue(self.scan(now=self.NOW - 3)["db"]["confirmed"])
+        self.stats[cid]["cpu_usec"] += 30_000
+        self.assertTrue(self.scan()["db"]["confirmed"])
+        self.assertEqual(self.cache[cid]["at"], self.NOW - 3, "le relevé de départ est gardé")
+        # Sur une fenêtre assez longue, le pic compte, à son vrai poids.
+        later = self.scan(now=self.NOW + 60)["db"]
+        self.assertTrue(later["confirmed"])
+        self.assertAlmostEqual(later["cpu_pct"], 0.03 / 63 * 100, places=3)
+
+    def test_fenetre_courte_n_efface_pas_une_activite_reelle(self):
+        cid = self.add("db", cpu_sec=1.0)
+        self.scan(now=self.NOW - 3)
+        self.stats[cid]["cpu_usec"] += 30_000
+        # Une connexion reste un fait instantané : elle compte tout de suite.
+        self.assertFalse(self.scan(busy_ports=(3306,))["db"]["confirmed"])
+        self.assertEqual(self.cache[cid]["busy_at"], self.NOW)
+
     def test_docker_injoignable_se_distingue_de_zero_conteneur(self):
         """Les deux cas donnent un menu vide : l'infobulle doit les séparer.
 
@@ -850,6 +873,47 @@ def prow(pid, name="slack", category="desktop_service", cost=100 * MB, confirmed
             "origin": origin, "origin_reason": None, "estimated": estimated,
             "stoppable": stoppable, "scope": scope, "program": program or name,
             "exe": exe}
+
+
+class TestDockerSocket(unittest.TestCase):
+    """Deux démons sur le poste (installation système et rootless, par exemple) :
+    un conteneur inconnu de l'un n'est pas arrêté chez l'autre."""
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp))
+        self.socks = (os.path.join(tmp, "a.sock"), os.path.join(tmp, "b.sock"))
+        for path in self.socks:
+            open(path, "w").close()
+        self.calls = []
+        saved = (gs.DOCKER_SOCKETS, gs._http_over_unix)
+        self.addCleanup(lambda: (setattr(gs, "DOCKER_SOCKETS", saved[0]),
+                                 setattr(gs, "_http_over_unix", saved[1])))
+        gs.DOCKER_SOCKETS = self.socks
+
+    def first_fails(self, exc):
+        def fake(sock_path, method, path, timeout):
+            self.calls.append(sock_path)
+            if sock_path == self.socks[0]:
+                raise exc
+            return 404, {}, b""
+        gs._http_over_unix = fake
+
+    def test_demon_lent_ne_cede_pas_la_parole(self):
+        # Le démon a accepté la connexion puis tardé : c'est lui qui fait foi.
+        # Le 404 de l'autre démon passerait pour « arrêté ».
+        self.first_fails(TimeoutError("timed out"))
+        self.assertEqual(gs._check_container("abc", "t"), (None, "docker_unreachable"))
+        self.assertEqual(self.calls, [self.socks[0]])
+
+    def test_prise_sans_demon_passe_a_la_suivante(self):
+        # Personne n'écoute, ou pas d'accès : le démon est ailleurs.
+        for exc in (ConnectionRefusedError(), PermissionError(), FileNotFoundError()):
+            self.calls = []
+            self.first_fails(exc)
+            self.assertEqual(gs.docker_request("GET", "/x")[0], 404)
+            self.assertEqual(self.calls, list(self.socks))
 
 
 class TestExclusions(unittest.TestCase):
@@ -1113,8 +1177,16 @@ class TestBatchValidation(unittest.TestCase):
                          self.index(grp))
         self.assertEqual(res["error"], "nouveau_membre")
 
+    def test_ligne_devenue_groupe_d_application_refusee(self):
+        # Affichée seule, puis un second processus du même lancement a dépassé
+        # le seuil : l'unité d'arrêt est maintenant le groupe. N'arrêter que le
+        # premier laisserait l'autre, sans que personne l'ait décidé.
+        grp = {"kind": "process_group", "group_type": "app", "stoppable": True,
+               "members": [mrow(1), mrow(2)]}
+        self.assertEqual(self.one(ref(1), grp)["error"], "devenu_groupe")
+
     def test_sessions_d_agents_jamais_arretees_ensemble(self):
-        grp = {"kind": "process_group", "stoppable": False,
+        grp = {"kind": "process_group", "group_type": "names", "stoppable": False,
                "members": [mrow(1), mrow(2)]}
         res = self.check({"kind": "process_group", "members": [ref(1), ref(2)]},
                          self.index(grp))
@@ -1187,6 +1259,56 @@ class TestBatchRun(unittest.TestCase):
         self.assertEqual(r[3]["error"], "token_mismatch")
         self.assertIsNotNone(a.wait(timeout=2))
         self.assertIsNone(tenace.poll(), "il a résisté : l'arrêt forcé reste à proposer")
+
+    def test_parent_et_enfant_dans_le_meme_lot(self):
+        # Le jeton contient le parent. Si le parent reçoit son signal et meurt
+        # avant que l'enfant soit revalidé, l'enfant change de parent, donc de
+        # jeton : il serait refusé à tort, et le groupe arrêté à moitié. La
+        # revalidation est ralentie pour que le cas se produise à chaque fois.
+        import subprocess
+        parent = subprocess.Popen([sys.executable, "-c",
+                                   "import subprocess, time; "
+                                   "c = subprocess.Popen(['sleep', '30']); "
+                                   "print(c.pid, flush=True); time.sleep(30)"],
+                                  stdout=subprocess.PIPE)
+        self.addCleanup(parent.stdout.close)
+        self.addCleanup(parent.wait)
+        self.addCleanup(lambda: parent.poll() is None and parent.kill())
+        child = gs.psutil.Process(int(parent.stdout.readline()))
+        # is_running() compare aussi l'heure de création : jamais un autre.
+        self.addCleanup(lambda: child.is_running() and child.kill())
+        members = [mrow(p, gs.kill_token(gs.live_info(p)[1])) for p in (parent.pid, child.pid)]
+        line = {"kind": "process_group", "group_type": "app", "stoppable": True,
+                "members": members}
+        gs.scan = lambda cfg: {"sections": {"hog": [line]}}
+        real = gs.revalidate
+
+        def slow(pid, token):
+            time.sleep(0.3)
+            return real(pid, token)
+        gs.revalidate = slow
+        self.addCleanup(lambda: setattr(gs, "revalidate", real))
+        target = {"kind": "process_group",
+                  "members": [ref(m["pid"], m["kill_token"]) for m in members]}
+        res = gs.do_batch({"targets": [target]}, CFG, 1.0)["results"][0]
+        self.assertEqual((res["result"], res["failed"]), ("stopped", []))
+        self.assertEqual(sorted(res["stopped"]), sorted([parent.pid, child.pid]))
+
+    def test_nom_illisible_n_est_pas_un_depart(self):
+        # « Parti » laisse partir les autres membres d'un groupe : il ne se dit
+        # que d'un processus qui n'existe plus, jamais d'une lecture refusée.
+        p = self.spawn(["sleep", "30"])
+        token = gs.kill_token(gs.live_info(p.pid)[1])
+        saved = gs.psutil.Process.name
+
+        def denied(proc):
+            raise gs.psutil.AccessDenied(proc.pid)
+        gs.psutil.Process.name = denied
+        try:
+            _, err = gs.revalidate(p.pid, token)
+        finally:
+            gs.psutil.Process.name = saved
+        self.assertEqual(err, "unknown: AccessDenied")
 
     def test_batch_invalide(self):
         self.assertEqual(gs.do_batch({"targets": []}, CFG, 0.5)["error"], "batch_invalide")

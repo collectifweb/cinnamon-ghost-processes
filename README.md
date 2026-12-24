@@ -245,12 +245,13 @@ ghostscan.py --exclude '{"add": [{"sig": "…", "label": "…"}], "remove": ["�
 python3 tests/test_ghostscan.py
 ```
 
-119 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+126 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
 conteneur sert encore, conteneur recréé entre l'analyse et l'arrêt, session d'agent
-dont la consigne cite « vite » ou un chemin `node_modules`. Une analyse complète
+dont la consigne cite « vite » ou un chemin `node_modules`, parent et enfant
+arrêtés dans le même lot, second démon Docker. Une analyse complète
 d'un poste type (serveur oublié dans tmux, services par cgroup ou par MainPID,
 Syncthing, Aparté, OpenDesign, sessions d'agents) passe du tableau de processus
 jusqu'au JSON.

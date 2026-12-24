@@ -205,6 +205,11 @@ CGROUP_PATTERNS = (
 
 CONTAINER_ACTIVITY_CACHE = "containers.json"
 CONTAINER_ACTIVITY_TTL = 7 * 86400
+# Le seuil processeur est fait pour l'intervalle d'analyse (60 s, 30 au moins).
+# Deux analyses à quelques secondes d'écart (menu ouvert, puis clic) gonflent un
+# simple contrôle de santé au-dessus du seuil : sous cette fenêtre, le dernier
+# taux mesuré sert, et le relevé de départ est gardé.
+CONTAINER_MIN_WINDOW = 30.0
 
 
 def _http_over_unix(sock_path, method, path, timeout):
@@ -267,8 +272,13 @@ def docker_request(method, path, timeout=1.5):
             if not os.path.exists(sock_path):
                 continue
             status, headers, body = _http_over_unix(sock_path, method, path, timeout)
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError):
+            continue     # personne n'écoute ici, ou pas d'accès : le démon est ailleurs
         except (OSError, ValueError, IndexError):
-            continue
+            # Un démon a accepté la connexion, puis a tardé ou mal répondu : c'est
+            # lui qui fait foi. Un second démon ne connaît pas ses conteneurs, et
+            # son « inconnu » (404) passerait pour « arrêté ».
+            return None, b""
         if headers.get("transfer-encoding", "").lower() == "chunked":
             body = _dechunk(body)
         return status, body
@@ -1283,7 +1293,11 @@ def scan_containers(cfg, busy_ports, ignored, now, found=None):
             continue
 
         last_at, last_cpu = record.get("at"), record.get("cpu")
-        if last_at and last_cpu is not None and now > last_at and cpu_usec >= last_cpu:
+        short = (last_at and now - last_at < CONTAINER_MIN_WINDOW
+                 and record.get("rate") is not None)
+        if short:
+            rate = record["rate"]
+        elif last_at and last_cpu is not None and now > last_at and cpu_usec >= last_cpu:
             rate = (cpu_usec - last_cpu) / 1e6 / (now - last_at)
         else:
             # Premier relevé : le compteur est cumulatif, la moyenne depuis le
@@ -1303,8 +1317,11 @@ def scan_containers(cfg, busy_ports, ignored, now, found=None):
         row["confirmed"] = row["idle_for"] >= cfg["container_idle"]
         row["reasons"] = container_reasons(row)
         rows.append(row)
-        fresh[cid] = {"cpu": cpu_usec, "at": now, "busy_at": busy_at,
-                      "started": started_at}
+        if short:
+            fresh[cid] = dict(record, busy_at=busy_at)
+        else:
+            fresh[cid] = {"cpu": cpu_usec, "at": now, "busy_at": busy_at,
+                          "started": started_at, "rate": rate}
 
     _cache_write(CONTAINER_ACTIVITY_CACHE, fresh)
     rows.sort(key=lambda r: -(r["mem"] + r["swap"]))
@@ -1748,8 +1765,10 @@ def revalidate(pid, token):
         return None, "token_mismatch"
     try:
         name = psutil.Process(pid).name()
-    except psutil.Error:
+    except psutil.NoSuchProcess:
         return None, "process_gone"
+    except psutil.Error as exc:
+        return None, "unknown: %s" % type(exc).__name__
     if blacklisted(name, info["exe"], info["cmdline_raw"]):
         return None, "blacklisted"
     # D1 : un service ne s'arrête pas d'ici, même avec un jeton valide.
@@ -1978,6 +1997,12 @@ def validate_target(target, index, absent_state=None):
     # L'unité d'arrêt : la liste fermée des membres présentés. Un membre nouveau
     # dans la ligne, et ce n'est plus celle qu'on a vue.
     ref_keys = {m[key_name] for m in members}
+    if kind == "process" and present and parents[0] is not None \
+            and parents[0].get("group_type") != "names":
+        # Montré seul, il fait maintenant partie d'un lancement d'application :
+        # l'unité d'arrêt est devenue le groupe. Seul un groupe par nom laisse
+        # chaque membre s'arrêter seul (D2).
+        return refuse("devenu_groupe", present[0])
     if kind != "process" and present:
         lines = {id(p): p for p in parents}
         if len(lines) != 1:
@@ -2004,9 +2029,14 @@ def do_batch(spec, cfg, wait):
     index = batch_index(scan(cfg))
     plans = [validate_target(t, index) for t in targets]
 
-    # Processus : jeton revalidé juste avant le signal, SIGTERM à tous, puis une
+    # Processus : tous les jetons revalidés d'abord, puis SIGTERM à tous, puis une
     # seule attente commune. Conteneurs en parallèle pendant ce temps.
+    # Revalider et signaler membre par membre arrêterait un groupe à moitié : le
+    # jeton contient le parent, et un enfant dont le parent vient de mourir a
+    # changé de parent. Entre la revalidation et le signal, psutil revérifie
+    # l'identité (numéro et heure de création) : jamais un numéro recyclé.
     results = []
+    checked = []
     sent = []
     for plan in plans:
         res = {"ok": plan["ok"]}
@@ -2021,17 +2051,18 @@ def do_batch(spec, cfg, wait):
             proc, err = revalidate(pid, token)
             if err == "process_gone":
                 res["gone"].append(pid)
-                continue
-            if err:
+            elif err:
                 res["failed"].append({"pid": pid, "error": err})
-                continue
-            try:
-                proc.terminate()
-                sent.append((res, pid, token, proc))
-            except psutil.NoSuchProcess:
-                res["gone"].append(pid)
-            except psutil.AccessDenied:
-                res["failed"].append({"pid": pid, "error": "access_denied"})
+            else:
+                checked.append((res, pid, token, proc))
+    for res, pid, token, proc in checked:
+        try:
+            proc.terminate()
+            sent.append((res, pid, token, proc))
+        except psutil.NoSuchProcess:
+            res["gone"].append(pid)
+        except psutil.AccessDenied:
+            res["failed"].append({"pid": pid, "error": "access_denied"})
 
     from concurrent.futures import ThreadPoolExecutor
     container_plans = [(res, plan) for res, plan in zip(results, plans)
