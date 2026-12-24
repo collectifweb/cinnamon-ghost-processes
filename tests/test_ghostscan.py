@@ -263,7 +263,8 @@ class TestDevCommand(unittest.TestCase):
                      ["/home/u/.bun/bin/bun", "dev"], ["deno", "task", "dev"]):
             self.assertTrue(gs.is_dev_command(argv), argv)
         for argv in (["outil", "dev"], ["outil", "start"], ["outil", "/tmp/serve"],
-                     ["hugo", "/tmp/serve"], ["bun", "run", "build"]):
+                     ["hugo", "/tmp/serve"], ["bun", "run", "build"],
+                     ["hugo", "task", "dev"], ["python3", "manage.py", "run", "dev"]):
             self.assertFalse(gs.is_dev_command(argv), argv)
         self.assertTrue(gs.is_dev_command(["python3", "manage.py", "runserver"]))
         self.assertFalse(gs.is_dev_command(["outil", "--name", "dev"]),
@@ -356,19 +357,32 @@ class TestServerInUse(unittest.TestCase):
         self.assertFalse(info["confirmed"])
         self.assertIn("connexions illisibles", info["reasons"])
 
+    def orphan(self, **kw):
+        # Seuil serveur au-dessus de l'âge : seule la branche orphelin s'applique.
+        cfg = dict(CFG, min_age_server=3 * HOUR)
+        base = dict(exe="/home/u/p/.venv/bin/python3", cwd="/home/u/p",
+                    argv=["python3", "worker.py"], ppid=1, age=2 * HOUR,
+                    project="/home/u/p")
+        base.update(kw)
+        info = make("python3", **base)
+        gs.classify(info, cfg, True)
+        return info
+
     def test_orphelin_connecte_reste_suspect(self):
-        # Sans la garde dans la branche orphelin, il y tomberait confirmé.
-        info = self.server(ppid=1, connected=True, project="/home/u/site",
-                           age=2 * HOUR)
+        info = self.orphan(ports=[{"ip": "127.0.0.1", "port": 8080}], connected=True)
+        self.assertEqual(info["category"], "orphan")
         self.assertFalse(info["confirmed"])
 
-    def test_orphelin_sans_port_ne_depend_pas_des_connexions(self):
-        info = classify(make(
-            "python3", exe="/home/u/p/.venv/bin/python3", cwd="/home/u/p",
-            argv=["python3", "worker.py"], ppid=1, age=5 * HOUR,
-            project="/home/u/p", connections_ok=False))
+    def test_orphelin_sans_port_confirme(self):
+        info = self.orphan()
         self.assertEqual(info["category"], "orphan")
         self.assertTrue(info["confirmed"])
+
+    def test_orphelin_lecture_tcp_en_echec_jamais_confirme(self):
+        """Lecture TCP en échec : sa liste de ports vide ne prouve rien."""
+        info = self.orphan(connections_ok=False)
+        self.assertEqual(info["category"], "orphan")
+        self.assertFalse(info["confirmed"])
 
     def test_lecture_des_connexions_en_echec(self):
         saved = gs.psutil.net_connections
@@ -658,6 +672,7 @@ class TestContainerPlumbing(ContainerHarness):
         row = self.scan()["sans-date"]
         self.assertFalse(row["confirmed"])
         self.assertIn("date de démarrage inconnue", row["reasons"])
+        self.assertIsNone(row["kill_token"], "identité non établie : pas d'arrêt")
 
     def test_connexions_illisibles_aucun_conteneur_confirme(self):
         self.add("djmtl_crm_mariadb", cpu_sec=19.2)

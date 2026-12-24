@@ -172,7 +172,11 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         item.addActor(box, { expand: true });
 
+        // Sans jeton (identité non établie), rien à arrêter : pas de bouton.
+        let stoppable = row.members
+            ? row.members.every((m) => m.kill_token) : !!row.kill_token;
         let killBtn = new St.Button({
+            visible: stoppable,
             child: new St.Icon({
                 icon_name: row.members ? "media-playback-stop" : "window-close",
                 icon_type: St.IconType.SYMBOLIC, icon_size: 16

@@ -109,7 +109,7 @@ DEV_TOOLS = {
 # un programme quelconque, « dev » ou « start » peut être du texte libre.
 DEV_SUBCOMMANDS = {"dev", "start", "serve", "server", "watch", "preview", "runserver"}
 DEV_LAUNCHERS = {"manage", "artisan", "hugo", "jekyll", "bun", "deno"}
-# Mots qui précèdent le nom du script à lancer : `bun run dev`, `deno task dev`.
+# Mots qui précèdent le nom du script chez bun et deno : `bun run dev`, `deno task dev`.
 SCRIPT_RUNNERS = {"run", "task"}
 # Programmes dont le vrai programme est le premier argument (le script).
 INTERPRETERS = {"node", "python", "python3", "bun", "deno", "ruby", "php"}
@@ -541,13 +541,15 @@ def is_dev_command(argv, exe=""):
         return False
     if _base(argv[idx]) in DEV_TOOLS:
         return True
-    # bun et deno prennent une sous-commande à la place d'un script.
-    if _base(argv[0]) in ("bun", "deno"):
+    # bun et deno prennent une sous-commande à la place d'un script, et eux
+    # seuls acceptent `run` ou `task` devant (`bun run dev`, `deno task dev`).
+    runner = _base(argv[0]) in ("bun", "deno")
+    if runner:
         idx = 0
     if _base(argv[idx]) not in DEV_LAUNCHERS:
         return False
     words = argv[idx + 1:idx + 3]
-    if words and words[0] in SCRIPT_RUNNERS:
+    if runner and words and words[0] in SCRIPT_RUNNERS:
         words = words[1:]
     return bool(words) and words[0] in DEV_SUBCOMMANDS
 
@@ -1040,7 +1042,9 @@ def scan_containers(cfg, busy_ports, ignored, now):
             ("connexions", busy_ports is not None)) if not ok]
         row["measured"] = not row["unmeasured"]
         row["connected"] = bool(busy_ports) and any(p in busy_ports for p in row["ports"])
-        row["kill_token"] = container_token(cid, started_at)
+        # Sans date de démarrage vérifiée, l'identité de l'instance n'est pas
+        # établie : pas de jeton, donc pas d'arrêt possible.
+        row["kill_token"] = container_token(cid, started_at) if started_known else None
 
         if not row["measured"]:
             row["cpu_pct"] = None
@@ -1198,7 +1202,9 @@ def classify(info, cfg, window_ok):
     elif (info["ppid"] <= 1 and info["project"] and (dev_exec or dev_cmd)
             and not info["visible"] and info["age"] >= cfg["min_age_orphan"]):
         info["category"] = "orphan"
-        info["confirmed"] = window_ok and (unused or not info["ports"])
+        # Lecture TCP en échec : la liste de ports vide ne prouve pas qu'il n'en a
+        # aucun. On ne confirme pas.
+        info["confirmed"] = window_ok and unused
     # 3. Section dédiée : affichés avec leur coût, jamais comptés au badge.
     elif known_app:
         info["category"] = "desktop_service"
