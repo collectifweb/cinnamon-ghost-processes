@@ -93,6 +93,14 @@ La politique de redémarrage n'entre pas en compte. Un `restart: always` sur une
 de données de développement est un confort, pas une déclaration d'intention : elle
 doit s'arrêter quand on ne travaille plus sur ce projet.
 
+Les conteneurs d'un même projet compose (un wp-env en lance trois à six) tiennent
+sur **une seule ligne**, sous le nom du projet, avec la mémoire de tous
+ses conteneurs. Le projet n'est signalé que si **chacun** de ses conteneurs est
+inutilisé : une connexion au site suffit à montrer que le projet sert encore, même
+si sa base de données, elle, ne reçoit rien de l'extérieur. Le bouton d'arrêt
+arrête le projet entier, et « exclure » l'exclut en entier. Un conteneur lancé hors
+compose garde sa propre ligne.
+
 La mémoire annoncée suit la même formule que `docker stats` (total du groupe moins
 le cache de fichiers inactif), pour que le chiffre corresponde à ce que vous lisez
 ailleurs.
@@ -126,7 +134,10 @@ Un conteneur, lui, ne reçoit jamais de signal : il est arrêté par `docker sto
 L'opération est réversible. L'image et les volumes restent en place, le conteneur
 se relance. Son jeton mélange l'identifiant et l'heure de démarrage, et il est
 revalidé juste avant l'arrêt : entre l'analyse et le clic, le conteneur a pu être
-recréé sous le même nom.
+recréé sous le même nom. Pour un projet compose, tous les jetons sont revalidés
+avant le premier arrêt : si un seul conteneur a changé, rien n'est arrêté. Les
+arrêts partent ensuite en même temps, pour que l'attente d'un conteneur lent ne
+s'additionne pas à celle des autres.
 
 ## Réglages
 
@@ -155,10 +166,11 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-43 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+55 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
-conteneur en cours d'utilisation, Docker absent.
+conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
+conteneur sert encore, conteneur recréé entre l'analyse et l'arrêt.
 
 ## Limites connues
 

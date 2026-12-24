@@ -144,8 +144,12 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         let bits = [];
         if (row.ports && row.ports.length)
             bits.push("port " + row.ports.map((p) => p.port).join(", "));
-        if (row.project_name) bits.push(row.project_name);
-        bits.push(row.container_id ? "conteneur " + row.short_id : "PID " + row.pid);
+        // Un projet compose porte déjà son nom en titre : inutile de le répéter.
+        if (row.project_name && row.project_name !== row.display_name)
+            bits.push(row.project_name);
+        if (!row.members) bits.push("PID " + row.pid);
+        else if (row.members.length > 1) bits.push(row.members.length + " conteneurs");
+        else bits.push("conteneur " + row.short_id);
         bits.push(formatAge(row.age));
         if (row.swap > 0) bits.push("swap " + formatSize(row.swap));
 
@@ -163,7 +167,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         let killBtn = new St.Button({
             child: new St.Icon({
-                icon_name: row.container_id ? "media-playback-stop" : "window-close",
+                icon_name: row.members ? "media-playback-stop" : "window-close",
                 icon_type: St.IconType.SYMBOLIC, icon_size: 16
             }),
             style: "padding: 4px;"
@@ -343,7 +347,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     _kill(row, force) {
         // Un conteneur ne s'arrête pas par un signal : `docker stop` laisse
         // l'image et les volumes en place, l'arrêt est réversible.
-        if (row.container_id) {
+        if (row.members) {
             this._stopContainer(row);
             return;
         }
@@ -382,16 +386,18 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     }
 
     _stopContainer(row) {
-        let args = this._helperArgs([
-            "--stop-container", row.container_id,
-            "--token", row.kill_token,
-            "--wait", String(this.term_wait)
-        ]);
+        // Tout le projet compose d'un coup : un jeton par conteneur, et le moteur
+        // les revalide tous avant le premier arrêt.
+        let extra = ["--wait", String(this.term_wait)];
+        row.members.forEach((m) => {
+            extra.push("--stop-container", m.id, "--token", m.kill_token);
+        });
+        let group = row.members.length > 1;
+        let what = (group ? "projet " : "conteneur ") + row.display_name;
 
-        this._runHelper(args, (res, err) => {
+        this._runHelper(this._helperArgs(extra), (res, err) => {
             if (err || !res) {
-                Main.notifyError("Processus fantômes",
-                    "Impossible d'arrêter le conteneur " + row.display_name);
+                Main.notifyError("Processus fantômes", "Impossible d'arrêter le " + what);
                 return;
             }
             if (!res.ok) {
@@ -399,12 +405,21 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 return;
             }
             if (res.result === "already_gone") {
-                Main.notify("Processus fantômes",
-                    "Le conteneur " + row.display_name + " était déjà arrêté.");
+                Main.notify("Processus fantômes", "Le " + what + " était déjà arrêté.");
+            } else if (res.result === "partial") {
+                let names = res.failed.map((f) => {
+                    let m = row.members.find((x) => x.id === f.container);
+                    return m ? (m.service || m.name) : f.container.slice(0, 12);
+                });
+                Main.notifyError("Processus fantômes",
+                    "Le " + what + " : " + res.stopped.length + " sur "
+                    + row.members.length + " conteneurs arrêtés. Échec pour : "
+                    + names.join(", ") + ".");
             } else {
                 Main.notify("Processus fantômes",
-                    "Conteneur " + row.display_name + " arrêté — "
-                    + formatSize(row.cost) + " libérés. Il peut être relancé.");
+                    "Le " + what + " est arrêté" + (group ? " (" + row.members.length
+                    + " conteneurs)" : "") + " — " + formatSize(row.cost)
+                    + " libérés. Il peut être relancé.");
             }
             this._scan(true);
         });
@@ -421,6 +436,12 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             docker_unreachable: "Docker ne répond plus.",
             inspect_illisible: "Réponse de Docker illisible."
         };
+        if (row.members) {
+            messages.token_mismatch = (row.members.length > 1
+                ? "Un conteneur du projet a changé depuis l'analyse : rien n'a été arrêté. "
+                : "Le conteneur a changé depuis l'analyse : arrêt refusé par sécurité. ")
+                + "Actualisez puis réessayez.";
+        }
         let key = String(error).split(":")[0];
         Main.notifyError("Processus fantômes",
             messages[key] || ("Arrêt refusé (" + error + ")"));

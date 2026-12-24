@@ -270,6 +270,7 @@ class ContainerHarness(unittest.TestCase):
         self.containers = []
         self.stats = {}
         self.cache = None
+        self.posts = []
         self._saved = (gs.docker_containers, gs.cgroup_stats,
                        gs.docker_request, gs._cache_read, gs._cache_write)
         gs.docker_containers = lambda: self.containers
@@ -286,6 +287,9 @@ class ContainerHarness(unittest.TestCase):
         self.cache = value
 
     def _fake_request(self, method, path, timeout=1.5):
+        if method == "POST":
+            self.posts.append(path)
+            return 204, b""
         for entry in self.containers:
             if entry["Id"] in path:
                 return 200, ('{"State": {"StartedAt": "%s", "Running": true}, '
@@ -295,7 +299,7 @@ class ContainerHarness(unittest.TestCase):
 
     def add(self, name, cid=None, started_ago=5 * 86400, cpu_sec=0.0,
             ports=(3306,), mem=100 * MB, swap=0, project="djmtl_crm",
-            image="mariadb:11"):
+            image="mariadb:11", service=None):
         cid = cid or (name * 8)[:64].ljust(64, "0")
         started = self.NOW - started_ago
         self.containers.append({
@@ -307,6 +311,7 @@ class ContainerHarness(unittest.TestCase):
             "_started_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                           time.gmtime(started)),
             "Labels": {"com.docker.compose.project": project,
+                       "com.docker.compose.service": service or name,
                        "com.docker.compose.project.working_dir":
                            "/home/alexandre/%s" % project} if project else {},
             "Ports": [{"PublicPort": p, "PrivatePort": 80, "Type": "tcp"}
@@ -320,6 +325,24 @@ class ContainerHarness(unittest.TestCase):
         rows = gs.scan_containers(CFG, set(busy_ports), ignored or NO_IGNORE,
                                   now or self.NOW)
         return {r["name"]: r for r in (rows or [])}
+
+    def lines(self, busy_ports=(), ignored=None):
+        rows = gs.scan_containers(CFG, set(busy_ports), ignored or NO_IGNORE,
+                                  self.NOW)
+        return {r["name"]: r for r in gs.group_containers(rows or [])}
+
+    def wp_env(self, project="wp-env-siteweb-9d5bbd42", **kw):
+        """Les trois conteneurs d'un wp-env réel : wordpress, mysql, cli."""
+        cids = {}
+        for service, port, mem in (("wordpress", (8888,), 180 * MB),
+                                   ("mysql", (), 220 * MB),
+                                   ("cli", (), 10 * MB)):
+            opts = dict(ports=port, mem=mem, project=project, service=service,
+                        image="%s-%s" % (project, service))
+            opts.update(kw.get(service, {}))
+            cids[service] = self.add("%s-%s-1" % (project, service),
+                                     cid=(service[0] * 64), **opts)
+        return cids
 
 
 class TestContainerGhosts(ContainerHarness):
@@ -456,6 +479,124 @@ class TestContainerPlumbing(ContainerHarness):
     def test_token_change_si_le_conteneur_est_relance(self):
         self.assertNotEqual(gs.container_token("abc", 1000.0),
                             gs.container_token("abc", 2000.0))
+
+
+class TestContainerGroups(ContainerHarness):
+    """Un projet compose est une seule ligne : on ne travaille pas sur la moitié
+    d'un projet. Il n'est confirmé que si tous ses conteneurs le sont."""
+
+    def test_wp_env_tient_sur_une_ligne(self):
+        self.wp_env()
+        lines = self.lines()
+        self.assertEqual(list(lines), ["wp-env-siteweb-9d5bbd42"])
+        line = lines["wp-env-siteweb-9d5bbd42"]
+        self.assertEqual(len(line["members"]), 3)
+        self.assertEqual(line["mem"], 410 * MB)
+        self.assertEqual(line["ports"], [8888])
+        self.assertTrue(line["confirmed"])
+        # Du plus gros au plus petit, comme le reste du menu.
+        self.assertIn("3 conteneurs : mysql, wordpress, cli", line["reasons"])
+
+    def test_un_membre_connecte_garde_tout_le_projet(self):
+        # On consulte le site : la base, elle, ne reçoit rien de l'extérieur.
+        self.wp_env()
+        line = self.lines(busy_ports=(8888,))["wp-env-siteweb-9d5bbd42"]
+        self.assertFalse(line["confirmed"])
+        self.assertEqual(line["idle_for"], 0.0)
+        self.assertIn("connexion en cours", line["reasons"])
+
+    def test_un_membre_qui_travaille_garde_tout_le_projet(self):
+        self.wp_env(mysql={"cpu_sec": 0.40 * 5 * 86400})
+        line = self.lines()["wp-env-siteweb-9d5bbd42"]
+        self.assertFalse(line["confirmed"])
+        self.assertGreater(line["cpu_pct"], CFG["container_cpu_pct"])
+
+    def test_le_plus_jeune_membre_date_le_projet(self):
+        # Un seul conteneur relancé il y a 2 min : le projet vient de resservir.
+        self.wp_env(wordpress={"started_ago": 120, "cpu_sec": 1.0})
+        line = self.lines()["wp-env-siteweb-9d5bbd42"]
+        self.assertFalse(line["confirmed"])
+        self.assertLess(line["age"], 200)
+
+    def test_projets_distincts_et_conteneurs_isoles_restent_separes(self):
+        self.wp_env()
+        self.add("djmtl_crm_mariadb", cid="d" * 64)
+        self.add("caboche-pg", cid="e" * 64, project=None, image="postgres:16")
+        lines = self.lines()
+        self.assertEqual(set(lines), {"wp-env-siteweb-9d5bbd42",
+                                      "djmtl_crm_mariadb", "caboche-pg"})
+        seul = lines["caboche-pg"]
+        self.assertEqual(len(seul["members"]), 1)
+        self.assertEqual(seul["members"][0]["id"], "e" * 64)
+        self.assertEqual(seul["members"][0]["kill_token"], seul["kill_token"])
+
+    def test_exclure_le_projet_exclut_tous_ses_conteneurs(self):
+        self.wp_env()
+        sig = self.lines()["wp-env-siteweb-9d5bbd42"]["ignore_signature"]
+        ignored = {"commands": [sig], "projects": [], "once": []}
+        self.assertEqual(self.lines(ignored=ignored), {})
+
+    def test_une_exclusion_deja_enregistree_reste_valable(self):
+        # Avant le regroupement, une exclusion visait un seul conteneur.
+        self.wp_env()
+        old = self.scan()["wp-env-siteweb-9d5bbd42-mysql-1"]["ignore_signature"]
+        ignored = {"commands": [old], "projects": [], "once": []}
+        line = self.lines(ignored=ignored)["wp-env-siteweb-9d5bbd42"]
+        self.assertEqual([m["service"] for m in line["members"]],
+                         ["wordpress", "cli"])
+
+    def test_un_projet_compte_pour_un_fantome(self):
+        self.wp_env()
+        rows = gs.scan_containers(CFG, set(), NO_IGNORE, self.NOW)
+        out = gs.build_output([], rows, True, time.time(), CFG)
+        self.assertEqual(out["totals"]["confirmed_count"], 1)
+        self.assertEqual(out["totals"]["confirmed_bytes"], 410 * MB)
+        self.assertEqual(out["docker"]["watched"], 3,
+                         "l'infobulle compte les conteneurs, pas les lignes")
+        self.assertEqual(len(out["sections"]["container"][0]["members"]), 3)
+
+
+class TestContainerStop(ContainerHarness):
+    """L'arrêt d'un projet : tout ou rien à la revalidation, puis docker stop."""
+
+    def pairs(self):
+        line = self.lines()["wp-env-siteweb-9d5bbd42"]
+        return [(m["id"], m["kill_token"]) for m in line["members"]]
+
+    def test_arret_du_projet_entier(self):
+        self.wp_env()
+        res = gs.do_stop_containers(self.pairs(), 3)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["result"], "stopped")
+        self.assertEqual(len(res["stopped"]), 3)
+        self.assertEqual(len(self.posts), 3)
+
+    def test_un_membre_recree_bloque_tout_le_projet(self):
+        """Un conteneur recréé depuis l'analyse : le projet n'est plus celui
+        qu'on a vu à l'écran, aucun arrêt ne part."""
+        self.wp_env()
+        pairs = self.pairs()
+        self.containers[1]["_started_iso"] = "2030-01-01T00:00:00Z"
+        res = gs.do_stop_containers(pairs, 3)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "token_mismatch")
+        self.assertEqual(self.posts, [], "aucun docker stop ne doit partir")
+
+    def test_membre_deja_arrete_ignore(self):
+        self.wp_env()
+        pairs = self.pairs()
+        del self.containers[2]          # le cli s'est arrêté entre-temps
+        res = gs.do_stop_containers(pairs, 3)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["stopped"]), 2)
+
+    def test_tout_deja_arrete(self):
+        self.wp_env()
+        pairs = self.pairs()
+        self.containers = []
+        res = gs.do_stop_containers(pairs, 3)
+        self.assertEqual(res["result"], "already_gone")
+        self.assertEqual(self.posts, [])
 
 
 if __name__ == "__main__":

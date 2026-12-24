@@ -330,6 +330,13 @@ def container_signature(row):
     ).hexdigest()[:32]
 
 
+def compose_signature(project):
+    """Signature d'exclusion d'un projet compose entier : la ligne regroupée
+    l'emporte avec elle, y compris les conteneurs qui s'y ajouteront."""
+    return hashlib.sha256(
+        ("docker-compose|%s" % project).encode("utf-8", "replace")).hexdigest()[:32]
+
+
 # --------------------------------------------------------------------------
 # Lectures /proc et signaux système
 # --------------------------------------------------------------------------
@@ -836,7 +843,10 @@ def container_reasons(row):
                        % ", ".join(str(p) for p in row["ports"][:3]))
     else:
         reasons.append("aucun port publié")
-    if row["compose_project"]:
+    if row.get("services"):
+        reasons.append("%d conteneurs : %s"
+                       % (len(row["services"]), ", ".join(row["services"])))
+    elif row["compose_project"]:
         reasons.append("projet %s" % row["compose_project"])
     reasons.append("démarré il y a %s" % human_duration(row["age"]))
     if row["connected"]:
@@ -895,6 +905,7 @@ def scan_containers(cfg, busy_ports, ignored, now):
             "name": names[0].lstrip("/") if names else cid[:12],
             "image": entry.get("Image") or "",
             "compose_project": labels.get("com.docker.compose.project"),
+            "compose_service": labels.get("com.docker.compose.service"),
             "project_dir": labels.get("com.docker.compose.project.working_dir"),
             # IPv4 et IPv6 donnent deux entrées pour la même publication.
             "ports": sorted({p["PublicPort"] for p in (entry.get("Ports") or [])
@@ -905,6 +916,9 @@ def scan_containers(cfg, busy_ports, ignored, now):
         }
         row["ignore_signature"] = container_signature(row)
         if row["ignore_signature"] in ignored["commands"]:
+            continue
+        if (row["compose_project"]
+                and compose_signature(row["compose_project"]) in ignored["commands"]):
             continue
         if row["project_dir"] and row["project_dir"] in ignored["projects"]:
             continue
@@ -943,6 +957,67 @@ def scan_containers(cfg, busy_ports, ignored, now):
     _cache_write(CONTAINER_ACTIVITY_CACHE, fresh)
     rows.sort(key=lambda r: -(r["mem"] + r["swap"]))
     return rows
+
+
+def _member(row):
+    return {"id": row["id"], "short_id": row["short_id"], "name": row["name"],
+            "service": row["compose_service"], "kill_token": row["kill_token"],
+            "cost": row["mem"] + row["swap"]}
+
+
+def group_containers(rows):
+    """Réunit en une seule ligne les conteneurs d'un même projet compose.
+
+    Un wp-env en lance trois à six : on ne travaille jamais sur la moitié d'un
+    projet, et les arrêter un par un n'a pas de sens. La ligne n'est confirmée que
+    si chaque membre l'est — un seul conteneur utilisé suffit à montrer que le
+    projet sert encore. Règle conjonctive, comme pour les processus : d'où
+    l'inactivité la plus courte et l'âge le plus jeune, jamais une moyenne.
+
+    Un conteneur lancé hors compose garde sa propre ligne, inchangée.
+    """
+    order, by_project = [], {}
+    for row in rows:
+        key = row["compose_project"] or ("container:" + row["id"])
+        if key not in by_project:
+            by_project[key] = []
+            order.append(key)
+        by_project[key].append(row)
+
+    lines = []
+    for key in order:
+        members = by_project[key]
+        if len(members) == 1:
+            line = dict(members[0], members=[_member(members[0])])
+            lines.append(line)
+            continue
+        first = members[0]
+        line = {
+            "id": None,
+            "short_id": None,
+            "name": first["compose_project"],
+            "image": "%d conteneurs" % len(members),
+            "compose_project": first["compose_project"],
+            "compose_service": None,
+            "project_dir": first["project_dir"],
+            "ports": sorted({p for m in members for p in m["ports"]}),
+            "mem": sum(m["mem"] for m in members),
+            "swap": sum(m["swap"] for m in members),
+            "age": min(m["age"] for m in members),
+            "cpu_pct": round(sum(m["cpu_pct"] for m in members), 3),
+            "connected": any(m["connected"] for m in members),
+            "idle_for": min(m["idle_for"] for m in members),
+            "confirmed": all(m["confirmed"] for m in members),
+            "kill_token": None,
+            "ignore_signature": compose_signature(first["compose_project"]),
+            "services": [m["compose_service"] or m["name"] for m in members],
+            "members": [_member(m) for m in members],
+        }
+        line["reasons"] = container_reasons(line)
+        lines.append(line)
+
+    lines.sort(key=lambda r: -(r["mem"] + r["swap"]))
+    return lines
 
 
 def classify(info, cfg, window_ok):
@@ -1055,7 +1130,7 @@ def build_output(entries, containers, window_ok, started, cfg):
     # Le signal fenêtre ne gouverne pas les conteneurs : ils n'en ont jamais par
     # construction. Sans wmctrl, ils restent donc confirmables — la prudence de
     # l'invariant 5 n'a pas d'objet ici.
-    for row in (containers or []):
+    for row in group_containers(containers or []):
         crow = {
             "container_id": row["id"],
             "short_id": row["short_id"],
@@ -1082,6 +1157,8 @@ def build_output(entries, containers, window_ok, started, cfg):
             "reasons": row["reasons"],
             "kill_token": row["kill_token"],
             "ignore_signature": row["ignore_signature"],
+            # L'arrêt passe toujours par les membres, un seul ou tout un projet.
+            "members": row["members"],
         }
         sections["container"].append(crow)
         if crow["confirmed"]:
@@ -1185,42 +1262,75 @@ def do_kill(pid, token, force, wait):
     return {"ok": True, "pid": pid, "signal": sig, "result": "terminated"}
 
 
-def do_stop_container(cid, token, wait):
-    """Arrête un conteneur par `docker stop`, jamais par un signal.
-
-    L'opération est réversible : l'image et les volumes restent, le conteneur se
-    relance. Le token est revalidé juste avant, comme pour un processus — entre le
-    scan et le clic, le conteneur a pu être recréé sous le même nom.
-    """
+def _check_container(cid, token):
+    """Revalide le jeton sur le conteneur vivant. Retourne (en_marche, erreur)."""
     status, body = docker_request("GET", "/v1.41/containers/%s/json" % cid)
     if status is None:
-        return {"ok": False, "error": "docker_unreachable", "container": cid}
+        return None, "docker_unreachable"
     if status == 404:
-        return {"ok": True, "container": cid, "result": "already_gone"}
+        return False, None
     if status != 200:
-        return {"ok": False, "error": "docker_status_%d" % status, "container": cid}
+        return None, "docker_status_%d" % status
     try:
         detail = json.loads(body)
         started_at = _parse_iso(detail["State"]["StartedAt"])
         running = bool(detail["State"].get("Running"))
     except (ValueError, KeyError, TypeError):
-        return {"ok": False, "error": "inspect_illisible", "container": cid}
-
+        return None, "inspect_illisible"
     if not running:
-        return {"ok": True, "container": cid, "result": "already_gone"}
+        return False, None
     if container_token(detail.get("Id") or cid, started_at) != token:
-        return {"ok": False, "error": "token_mismatch", "container": cid}
+        return None, "token_mismatch"
+    return True, None
 
+
+def _stop_container(cid, wait):
+    """`docker stop` : signal d'arrêt du conteneur, puis arrêt forcé après `wait` s."""
     status, _ = docker_request(
         "POST", "/v1.41/containers/%s/stop?t=%d" % (cid, int(wait)),
         timeout=int(wait) + 5)
-    if status in (204, 304):
-        return {"ok": True, "container": cid, "result": "stopped"}
-    if status == 404:
-        return {"ok": True, "container": cid, "result": "already_gone"}
+    if status in (204, 304, 404):
+        return None
     if status is None:
-        return {"ok": False, "error": "docker_unreachable", "container": cid}
-    return {"ok": False, "error": "stop_status_%d" % status, "container": cid}
+        return "docker_unreachable"
+    return "stop_status_%d" % status
+
+
+def do_stop_containers(pairs, wait):
+    """Arrête un conteneur, ou tout un projet compose, par `docker stop`.
+
+    Jamais par un signal : l'opération est réversible, l'image et les volumes
+    restent, le conteneur se relance. Chaque jeton est revalidé AVANT le premier
+    arrêt — entre le scan et le clic, un conteneur a pu être recréé sous le même
+    nom. Si un seul membre a changé, le projet n'est plus celui qu'on a vu à
+    l'écran : rien n'est arrêté.
+
+    Les arrêts partent ensuite en parallèle : un conteneur qui ignore le signal
+    d'arrêt fait attendre `wait` secondes, et cette attente ne doit pas
+    s'additionner sur les cinq conteneurs d'un wp-env.
+    """
+    running = []
+    for cid, token in pairs:
+        alive, err = _check_container(cid, token)
+        if err:
+            return {"ok": False, "error": err, "container": cid}
+        if alive:
+            running.append(cid)
+    if not running:
+        return {"ok": True, "result": "already_gone", "stopped": [], "failed": []}
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(running)) as pool:
+        errors = list(pool.map(lambda cid: _stop_container(cid, wait), running))
+
+    stopped = [cid for cid, err in zip(running, errors) if not err]
+    failed = [{"container": cid, "error": err}
+              for cid, err in zip(running, errors) if err]
+    if not stopped:
+        return {"ok": False, "error": failed[0]["error"],
+                "container": failed[0]["container"], "stopped": [], "failed": failed}
+    return {"ok": True, "result": "partial" if failed else "stopped",
+            "stopped": stopped, "failed": failed}
 
 
 # --------------------------------------------------------------------------
@@ -1232,7 +1342,8 @@ def main():
     ap.add_argument("--json", action="store_true", help="scan et sortie JSON")
     ap.add_argument("--explain", action="store_true", help="sortie lisible")
     ap.add_argument("--kill", type=int, metavar="PID")
-    ap.add_argument("--token", help="token de kill obtenu au scan")
+    ap.add_argument("--token", action="append",
+                    help="jeton obtenu au scan : un par --kill ou --stop-container")
     ap.add_argument("--force", action="store_true", help="SIGKILL au lieu de SIGTERM")
     ap.add_argument("--wait", type=float, default=3.0)
     ap.add_argument("--ignore-add", metavar="SIG")
@@ -1244,7 +1355,8 @@ def main():
     ap.add_argument("--prefilter-ratio", type=float, default=0.5)
     ap.add_argument("--min-age-server", type=float, default=300.0)
     ap.add_argument("--min-age-orphan", type=float, default=900.0)
-    ap.add_argument("--stop-container", metavar="ID")
+    ap.add_argument("--stop-container", metavar="ID", action="append",
+                    help="répétable : un projet compose s'arrête en entier")
     ap.add_argument("--container-idle", type=float, default=14400.0,
                     help="inactivité avant de signaler un conteneur (défaut 4 h)")
     ap.add_argument("--container-cpu-pct", type=float, default=0.5,
@@ -1254,17 +1366,19 @@ def main():
     args = ap.parse_args()
 
     if args.stop_container:
-        if not args.token:
+        # Un jeton par conteneur, dans le même ordre.
+        if not args.token or len(args.token) != len(args.stop_container):
             out({"ok": False, "error": "token_required"})
             return
-        out(do_stop_container(args.stop_container, args.token, args.wait))
+        out(do_stop_containers(list(zip(args.stop_container, args.token)),
+                               args.wait))
         return
 
     if args.kill is not None:
-        if not args.token:
+        if not args.token or len(args.token) != 1:
             out(  {"ok": False, "error": "token_required"})
             return
-        out(do_kill(args.kill, args.token, args.force, args.wait))
+        out(do_kill(args.kill, args.token[0], args.force, args.wait))
         return
 
     if args.ignore_list:
@@ -1342,8 +1456,12 @@ def render(res):
         print("=== %s (%d) ===" % (titles[key], len(rows)))
         for r in rows:
             flag = "CONFIRME" if r["confirmed"] else "suspect "
-            ident = ("id=%s" % r["short_id"] if key == "container"
-                     else "pid=%d" % r["pid"])
+            if key != "container":
+                ident = "pid=%d" % r["pid"]
+            elif len(r["members"]) > 1:
+                ident = "%d conteneurs" % len(r["members"])
+            else:
+                ident = "id=%s" % r["short_id"]
             print("  [%s] %-30s %-16s %6.0f Mo (uss %.0f + swap %.0f)"
                   % (flag, r["display_name"][:30], ident, r["cost"] / MB,
                      r["uss"] / MB, r["swap"] / MB))
