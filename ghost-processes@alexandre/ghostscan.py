@@ -885,17 +885,15 @@ def listening_ports():
     Tout se lit dans la même passe : net_connections() parcourt déjà /proc/net/tcp
     en entier, le repayer pour les connexions établies serait du gaspillage.
 
-    Retourne (ports, busy, served) :
-    - busy : ports locaux ayant une connexion établie, tous processus confondus.
-      Sert aux conteneurs, dont le relais docker-proxy tourne sous root (PID illisible).
-    - served : pour chacun de nos processus, ses ports locaux en connexion établie.
-      Un serveur dont un port d'écoute a une connexion est utilisé.
-    busy et served valent None si la lecture a échoué : « aucune connexion » ne
-    doit jamais être déduit d'une mesure impossible.
+    Retourne (ports, busy) : busy = ports locaux ayant une connexion établie.
+    Un serveur dont un port d'écoute y figure est utilisé. On ne demande pas que
+    la connexion appartienne au processus : une connexion encore dans la file
+    d'attente (pas encore acceptée) n'a pas de PID, et le relais docker-proxy
+    des conteneurs tourne sous root. busy vaut None si la lecture a échoué :
+    « aucune connexion » ne doit jamais être déduit d'une mesure impossible.
     """
     ports = {}
     busy = set()
-    served = {}
     try:
         for conn in psutil.net_connections(kind="tcp"):
             if conn.status == psutil.CONN_LISTEN and conn.pid:
@@ -903,11 +901,9 @@ def listening_ports():
                     {"ip": conn.laddr.ip, "port": conn.laddr.port})
             elif conn.status == psutil.CONN_ESTABLISHED and conn.laddr:
                 busy.add(conn.laddr.port)
-                if conn.pid:
-                    served.setdefault(conn.pid, set()).add(conn.laddr.port)
     except (psutil.Error, OSError):
-        return ports, None, None
-    return ports, busy, served
+        return ports, None
+    return ports, busy
 
 
 def scan(cfg):
@@ -917,7 +913,7 @@ def scan(cfg):
 
     wins, window_ok = window_pids()
     procs = collect(uid)
-    ports, busy_ports, served = listening_ports()
+    ports, busy_ports = listening_ports()
     service_pids = systemd_user_service_pids()
     desktop_bins = desktop_app_binaries()
     ignored = load_ignored()
@@ -993,9 +989,9 @@ def scan(cfg):
             "pgid": pgid, "sid": sid,
             "rss": rss, "swap": swap, "age": age, "ports": proc_ports,
             "visible": visible,
-            "connections_ok": served is not None,
-            "connected": bool(served is not None and proc_ports and (
-                {p["port"] for p in proc_ports} & served.get(pid, set()))),
+            "connections_ok": busy_ports is not None,
+            "connected": bool(busy_ports and proc_ports and (
+                {p["port"] for p in proc_ports} & busy_ports)),
             "project": find_project_root(cwd),
             "is_agent": agent,
             "is_desktop_app": is_desktop_app(meta["name"], exe, desktop_bins),
@@ -1186,6 +1182,9 @@ def scan_containers(cfg, busy_ports, ignored, now):
             ("connexions", busy_ports is not None)) if not ok]
         row["measured"] = not row["unmeasured"]
         row["connected"] = bool(busy_ports) and any(p in busy_ports for p in row["ports"])
+        row["protections"] = (["connected"] if row["connected"] else []) + (
+            ["connections_unreadable"] if busy_ports is None else []) + (
+            ["unmeasured"] if not row["measured"] else [])
         # Sans date de démarrage vérifiée, l'identité de l'instance n'est pas
         # établie : pas de jeton, donc pas d'arrêt possible.
         row["kill_token"] = container_token(cid, started_at) if started_known else None
@@ -1232,7 +1231,8 @@ def scan_containers(cfg, busy_ports, ignored, now):
 def _member(row):
     return {"id": row["id"], "short_id": row["short_id"], "name": row["name"],
             "service": row["compose_service"], "kill_token": row["kill_token"],
-            "cost": row["mem"] + row["swap"]}
+            "cost": row["mem"] + row["swap"], "confirmed": row["confirmed"],
+            "protections": row["protections"]}
 
 
 def group_containers(rows):
@@ -1384,6 +1384,29 @@ def classify(info, cfg, window_ok):
         + (1 if not info["visible"] else 0) + (1 if info["age"] > 7200 else 0))
 
 
+# Ce qui protège une cible au moment de l'arrêt. Un identifiant inconnu dans une
+# référence envoyée par l'applet fait refuser la cible.
+PROTECTIONS = {"connected", "connections_unreadable", "unmeasured", "window",
+               "window_signal_lost", "service"}
+# Celles-là refusent l'arrêt quelle que soit la référence (D1).
+ABSOLUTE_PROTECTIONS = {"service"}
+
+
+def process_protections(info, window_ok):
+    prot = []
+    if info["connected"]:
+        prot.append("connected")
+    if not info["connections_ok"]:
+        prot.append("connections_unreadable")
+    if not window_ok:
+        prot.append("window_signal_lost")
+    elif info["visible"]:
+        prot.append("window")
+    if info["is_service"]:
+        prot.append("service")
+    return prot
+
+
 def _program(info):
     """Nom de programme servant au regroupement par nom (claude, slack…)."""
     if info.get("is_agent"):
@@ -1513,6 +1536,7 @@ def build_output(entries, containers, window_ok, started, cfg):
             # D1 : un service ne s'arrête pas d'ici (il serait relancé, ou
             # c'est un service du bureau). L'exclure reste possible.
             "stoppable": not info["is_service"],
+            "protections": process_protections(info, window_ok),
         }
         sections[info["category"]].append(row)
 
@@ -1602,6 +1626,24 @@ def build_output(entries, containers, window_ok, started, cfg):
 # Kill
 # --------------------------------------------------------------------------
 
+def live_info(pid):
+    """Ce qui entre dans le jeton, lu sur le processus vivant."""
+    proc = psutil.Process(pid)
+    with proc.oneshot():
+        info = {
+            "pid": pid,
+            "create_time": proc.create_time(),
+            "uid": proc.uids().real,
+            "exe": _safe(proc.exe),
+            "cwd": _safe(proc.cwd),
+            "cmdline_raw": " ".join(proc.cmdline()),
+            "ppid": proc.ppid(),
+        }
+    info["pgid"] = os.getpgid(pid)
+    info["sid"] = os.getsid(pid)
+    return proc, info
+
+
 def revalidate(pid, token):
     """Recalcule le token sur le processus vivant et le compare.
 
@@ -1609,21 +1651,13 @@ def revalidate(pid, token):
     été recyclé par un autre processus.
     """
     try:
-        proc = psutil.Process(pid)
-        with proc.oneshot():
-            info = {
-                "pid": pid,
-                "create_time": proc.create_time(),
-                "uid": proc.uids().real,
-                "exe": _safe(proc.exe),
-                "cwd": _safe(proc.cwd),
-                "cmdline_raw": " ".join(proc.cmdline()),
-                "ppid": proc.ppid(),
-            }
-        info["pgid"] = os.getpgid(pid)
-        info["sid"] = os.getsid(pid)
+        proc, info = live_info(pid)
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        # ZombieProcess en hérite : mort, en attente d'être ramassé.
+        return None, "process_gone"
     except (psutil.Error, OSError) as exc:
-        return None, "process_gone: %s" % type(exc).__name__
+        # Accès refusé ou autre : on ne sait pas, ce n'est pas « parti ».
+        return None, "unknown: %s" % type(exc).__name__
 
     if info["uid"] != os.getuid():
         return None, "uid_mismatch"
@@ -1683,8 +1717,11 @@ def _check_container(cid, token):
     try:
         detail = json.loads(body)
         started_at = _parse_iso(detail["State"]["StartedAt"])
-        running = bool(detail["State"].get("Running"))
+        running = detail["State"]["Running"]
+        if not isinstance(running, bool):
+            raise TypeError(running)
     except (ValueError, KeyError, TypeError):
+        # Réponse incomplète : état inconnu, jamais « arrêté ».
         return None, "inspect_illisible"
     if not running:
         return False, None
@@ -1743,6 +1780,215 @@ def do_stop_containers(pairs, wait):
 
 
 # --------------------------------------------------------------------------
+# Arrêt par lot : la seule voie depuis le menu
+# --------------------------------------------------------------------------
+#
+# L'applet envoie, pour chaque cible, l'état de référence que l'analyse lui avait
+# donné : jetons, `confirmed` et `protections` de chaque membre. Le moteur refait
+# une analyse et refuse une cible si, pour un seul membre, l'identité a changé,
+# une protection est apparue, une protection absolue s'applique, ou si elle était
+# confirmée et ne l'est plus. Un membre absent de la nouvelle analyse est vérifié
+# directement : seul un arrêt établi laisse partir les autres. La référence ne
+# vient jamais de l'applet elle-même : cocher, décocher, recocher n'y change rien.
+
+def _absent_process_state(pid, token):
+    """Membre absent de la nouvelle analyse : arrêté, changé, encore là, ou inconnu."""
+    try:
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return "gone"
+    except psutil.ZombieProcess:       # avant NoSuchProcess, dont il hérite
+        return "gone"
+    except psutil.NoSuchProcess:
+        return "gone"
+    except psutil.Error:
+        return "unknown"
+    _, err = revalidate(pid, token)
+    if err == "process_gone":
+        return "gone"
+    if err == "token_mismatch":
+        return "changed"
+    # Vivant et identique, mais plus dans l'analyse : fenêtre gagnée, exclu,
+    # passé sous le pré-filtre… ou protégé (service, blacklist) : on n'y touche pas.
+    return "unknown" if err else "alive"
+
+
+def _absent_container_state(cid, token):
+    alive, err = _check_container(cid, token)
+    if err == "token_mismatch":
+        return "changed"
+    if err:
+        return "unknown"
+    return "alive" if alive else "gone"
+
+
+ABSENT_REFUSALS = {"alive": "toujours_en_marche", "changed": "token_mismatch",
+                   "unknown": "etat_inconnu"}
+
+
+def batch_index(result):
+    """Membres de la nouvelle analyse : clé → (membre, ligne qui le contient)."""
+    procs, conts = {}, {}
+    for section in result["sections"].values():
+        for row in section:
+            if row["kind"] == "process":
+                procs[row["pid"]] = (row, None)
+            elif row["kind"] == "process_group":
+                for m in row["members"]:
+                    procs[m["pid"]] = (m, row)
+            else:
+                for m in row["members"]:
+                    conts[m["id"]] = (m, row)
+    return procs, conts
+
+
+def validate_target(target, index, absent_state=None):
+    """Décide si une cible peut être arrêtée. Retourne un résultat de refus, ou
+    les membres à arrêter et ceux déjà arrêtés. Pure : rien n'est envoyé ici."""
+    def refuse(error, member=None, detail=None):
+        out = {"ok": False, "result": "refused", "error": error}
+        if member is not None:
+            out["member"] = member
+        if detail:
+            out["detail"] = detail
+        return out
+
+    kind = target.get("kind") if isinstance(target, dict) else None
+    members = target.get("members") if kind else None
+    if kind not in ("process", "process_group", "container") or not isinstance(
+            members, list) or not members or (kind == "process" and len(members) != 1):
+        return refuse("cible_invalide")
+    key_name = "id" if kind == "container" else "pid"
+    for m in members:
+        if (not isinstance(m, dict) or m.get(key_name) is None
+                or not isinstance(m.get("token"), str)
+                or not set(m.get("protections") or []) <= PROTECTIONS):
+            return refuse("reference_invalide")
+
+    procs, conts = index
+    table = conts if kind == "container" else procs
+    if absent_state is None:
+        absent_state = _absent_container_state if kind == "container" else _absent_process_state
+    present, gone, parents = [], [], []
+    for m in members:
+        key = m[key_name]
+        cur = table.get(key)
+        if cur is None:
+            state = absent_state(key, m["token"])
+            if state == "gone":
+                gone.append(key)
+                continue
+            return refuse(ABSENT_REFUSALS[state], key)
+        row, parent = cur
+        if row.get("kill_token") != m["token"]:
+            return refuse("token_mismatch", key)
+        prot = set(row.get("protections") or [])
+        if prot & ABSOLUTE_PROTECTIONS or row.get("stoppable") is False:
+            return refuse("service", key)
+        if m.get("confirmed") and not row.get("confirmed"):
+            return refuse("plus_confirme", key)
+        new = prot - set(m.get("protections") or [])
+        if new:
+            return refuse("nouvelle_protection", key, sorted(new))
+        present.append(key)
+        parents.append(parent)
+
+    # L'unité d'arrêt : la liste fermée des membres présentés. Un membre nouveau
+    # dans la ligne, et ce n'est plus celle qu'on a vue.
+    ref_keys = {m[key_name] for m in members}
+    if kind != "process" and present:
+        lines = {id(p): p for p in parents}
+        if len(lines) != 1:
+            return refuse("unite_changee")
+        line = parents[0]
+        if line is None:
+            if kind == "container" or len(present) > 1:
+                return refuse("unite_changee")
+        else:
+            if kind == "process_group" and not line.get("stoppable"):
+                return refuse("pas_d_arret_collectif")
+            if not {m[key_name] for m in line["members"]} <= ref_keys:
+                return refuse("nouveau_membre")
+    return {"ok": True, "stop": [(k, m["token"]) for k in present
+                                 for m in members if m[key_name] == k],
+            "gone": gone, "kind": kind}
+
+
+def do_batch(spec, cfg, wait):
+    targets = spec.get("targets") if isinstance(spec, dict) else None
+    if not isinstance(targets, list) or not targets:
+        return {"ok": False, "error": "batch_invalide"}
+    started = time.time()
+    index = batch_index(scan(cfg))
+    plans = [validate_target(t, index) for t in targets]
+
+    # Processus : jeton revalidé juste avant le signal, SIGTERM à tous, puis une
+    # seule attente commune. Conteneurs en parallèle pendant ce temps.
+    results = []
+    sent = []
+    for plan in plans:
+        res = {"ok": plan["ok"]}
+        if not plan["ok"]:
+            results.append(plan)
+            continue
+        res.update(stopped=[], still_alive=[], failed=[], gone=list(plan["gone"]))
+        results.append(res)
+        if plan["kind"] == "container":
+            continue
+        for pid, token in plan["stop"]:
+            proc, err = revalidate(pid, token)
+            if err == "process_gone":
+                res["gone"].append(pid)
+                continue
+            if err:
+                res["failed"].append({"pid": pid, "error": err})
+                continue
+            try:
+                proc.terminate()
+                sent.append((res, pid, token, proc))
+            except psutil.NoSuchProcess:
+                res["gone"].append(pid)
+            except psutil.AccessDenied:
+                res["failed"].append({"pid": pid, "error": "access_denied"})
+
+    from concurrent.futures import ThreadPoolExecutor
+    container_plans = [(res, plan) for res, plan in zip(results, plans)
+                       if plan["ok"] and plan["kind"] == "container" and plan["stop"]]
+    with ThreadPoolExecutor(max_workers=max(1, len(container_plans))) as pool:
+        futures = [(res, pool.submit(do_stop_containers, plan["stop"], wait))
+                   for res, plan in container_plans]
+        if sent:
+            _, alive = psutil.wait_procs([p for _, _, _, p in sent], timeout=wait)
+            alive = set(alive)
+            for res, pid, token, proc in sent:
+                if proc in alive:
+                    res["still_alive"].append({"pid": pid, "token": token})
+                else:
+                    res["stopped"].append(pid)
+        for res, fut in futures:
+            out = fut.result()
+            if not out.get("ok") and "stopped" not in out:
+                res["failed"].append({"container": out.get("container"),
+                                      "error": out.get("error")})
+            else:
+                res["stopped"].extend(out.get("stopped", []))
+                res["failed"].extend(out.get("failed", []))
+
+    for res in results:
+        if not res["ok"]:
+            continue
+        done = res["stopped"]
+        if res["failed"] or res["still_alive"]:
+            res["result"] = "partial" if done else (
+                "still_alive" if res["still_alive"] and not res["failed"] else "failed")
+        elif done:
+            res["result"] = "stopped"
+        else:
+            res["result"] = "already_gone"
+    return {"ok": True, "results": results,
+            "duration_ms": round((time.time() - started) * 1000, 1)}
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1776,7 +2022,31 @@ def main():
                     help="ne pas regrouper les processus d'un même lancement d'application")
     ap.add_argument("--group-names", default="claude,codex",
                     help="programmes toujours regroupés, séparés par des virgules")
+    ap.add_argument("--batch", metavar="JSON",
+                    help="arrêt de plusieurs cibles, chacune revalidée sur une "
+                         "nouvelle analyse (voie unique du menu)")
     args = ap.parse_args()
+
+    cfg = {
+        "hog_mb": args.hog_mb,
+        "prefilter_ratio": args.prefilter_ratio,
+        "min_age_server": args.min_age_server,
+        "min_age_orphan": args.min_age_orphan,
+        "containers": not args.no_containers,
+        "container_idle": args.container_idle,
+        "container_cpu_pct": args.container_cpu_pct,
+        "group_apps": not args.no_group_apps,
+        "group_names": [n.strip() for n in args.group_names.split(",") if n.strip()],
+    }
+
+    if args.batch is not None:
+        try:
+            spec = json.loads(args.batch)
+        except ValueError:
+            out({"ok": False, "error": "batch_invalide"})
+            return
+        out(do_batch(spec, cfg, args.wait))
+        return
 
     if args.stop_container:
         # Un jeton par conteneur, dans le même ordre.
@@ -1819,17 +2089,6 @@ def main():
         out({"ok": True, "ignored": data})
         return
 
-    cfg = {
-        "hog_mb": args.hog_mb,
-        "prefilter_ratio": args.prefilter_ratio,
-        "min_age_server": args.min_age_server,
-        "min_age_orphan": args.min_age_orphan,
-        "containers": not args.no_containers,
-        "container_idle": args.container_idle,
-        "container_cpu_pct": args.container_cpu_pct,
-        "group_apps": not args.no_group_apps,
-        "group_names": [n.strip() for n in args.group_names.split(",") if n.strip()],
-    }
     result = scan(cfg)
 
     if args.explain:

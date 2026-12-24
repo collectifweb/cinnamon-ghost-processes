@@ -384,17 +384,33 @@ class TestServerInUse(unittest.TestCase):
         self.assertEqual(info["category"], "orphan")
         self.assertFalse(info["confirmed"])
 
+    def test_connexion_pas_encore_acceptee(self):
+        """Une connexion dans la file d'attente n'a pas de PID : elle compte
+        quand même (cas trouvé en essai réel le 2026-12-24)."""
+        conn = lambda status, port, pid: type("C", (), {
+            "status": status, "laddr": type("A", (), {"ip": "127.0.0.1", "port": port})(),
+            "pid": pid})()
+        saved = gs.psutil.net_connections
+        gs.psutil.net_connections = lambda kind="tcp": [
+            conn(gs.psutil.CONN_LISTEN, 8973, 4242),
+            conn(gs.psutil.CONN_ESTABLISHED, 8973, None)]
+        try:
+            ports, busy = gs.listening_ports()
+        finally:
+            gs.psutil.net_connections = saved
+        self.assertEqual(busy, {8973})
+        self.assertEqual(ports[4242][0]["port"], 8973)
+
     def test_lecture_des_connexions_en_echec(self):
         saved = gs.psutil.net_connections
         def boom(kind="tcp"):
             raise gs.psutil.AccessDenied()
         gs.psutil.net_connections = boom
         try:
-            ports, busy, served = gs.listening_ports()
+            ports, busy = gs.listening_ports()
         finally:
             gs.psutil.net_connections = saved
         self.assertIsNone(busy)
-        self.assertIsNone(served)
 
 
 class TestEdgeCases(unittest.TestCase):
@@ -921,6 +937,185 @@ class TestCommandSummary(unittest.TestCase):
             self.assertEqual(gs.command_summary(argv, ""), expected, argv)
 
 
+def mrow(pid, token=None, confirmed=False, protections=(), stoppable=True):
+    """Membre d'une analyse, réduit à ce que l'arrêt par lot compare."""
+    return {"kind": "process", "pid": pid, "kill_token": token or "t%d" % pid,
+            "confirmed": confirmed, "protections": list(protections),
+            "stoppable": stoppable}
+
+
+def ref(pid, token=None, confirmed=False, protections=()):
+    return {"pid": pid, "token": token or "t%d" % pid, "confirmed": confirmed,
+            "protections": list(protections)}
+
+
+def cref(cid, confirmed=False, protections=()):
+    return {"id": cid, "token": "t" + cid, "confirmed": confirmed,
+            "protections": list(protections)}
+
+
+def cmember(cid, confirmed=False, protections=()):
+    return {"id": cid, "kill_token": "t" + cid, "confirmed": confirmed,
+            "protections": list(protections)}
+
+
+class TestBatchValidation(unittest.TestCase):
+    """Les cas convenus avec Codex (rounds 3 et 4) : la décision ne dépend que de
+    la référence présentée et de la nouvelle analyse."""
+
+    def index(self, *rows, containers=()):
+        procs, conts = {}, {}
+        for row in rows:
+            if row["kind"] == "process_group":
+                for m in row["members"]:
+                    procs[m["pid"]] = (m, row)
+            else:
+                procs[row["pid"]] = (row, None)
+        for line in containers:
+            for m in line["members"]:
+                conts[m["id"]] = (m, line)
+        return procs, conts
+
+    def check(self, target, index, absent="gone"):
+        return gs.validate_target(target, index, lambda key, token: absent)
+
+    def one(self, reference, current):
+        return self.check({"kind": "process", "members": [reference]}, self.index(current))
+
+    def test_suspect_deja_connecte_reste_admis(self):
+        res = self.one(ref(1, protections=["connected"]), mrow(1, protections=["connected"]))
+        self.assertTrue(res["ok"])
+
+    def test_suspect_nouvellement_connecte_refuse(self):
+        res = self.one(ref(1), mrow(1, protections=["connected"]))
+        self.assertEqual((res["error"], res["detail"]), ("nouvelle_protection", ["connected"]))
+
+    def test_protection_perdue_admise(self):
+        self.assertTrue(self.one(ref(1, protections=["connected"]), mrow(1))["ok"])
+
+    def test_confirme_qui_ne_l_est_plus_refuse(self):
+        res = self.one(ref(1, confirmed=True), mrow(1, confirmed=False))
+        self.assertEqual(res["error"], "plus_confirme")
+
+    def test_service_refuse_quelle_que_soit_la_reference(self):
+        res = self.one(ref(1, protections=["service"]), mrow(1, protections=["service"]))
+        self.assertEqual(res["error"], "service")
+
+    def test_jeton_change_refuse(self):
+        self.assertEqual(self.one(ref(1, token="ancien"), mrow(1))["error"], "token_mismatch")
+
+    def test_reference_invalide(self):
+        res = self.one(ref(1, protections=["inventee"]), mrow(1))
+        self.assertEqual(res["error"], "reference_invalide")
+
+    def test_membre_absent_arrete_les_autres_partent(self):
+        grp = {"kind": "process_group", "stoppable": True,
+               "members": [mrow(2), mrow(3)]}
+        res = self.check({"kind": "process_group",
+                          "members": [ref(1), ref(2), ref(3)]}, self.index(grp), "gone")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["gone"], [1])
+        self.assertEqual([k for k, _ in res["stop"]], [2, 3])
+
+    def test_membre_absent_mais_vivant_ou_inconnu_bloque_le_groupe(self):
+        grp = {"kind": "process_group", "stoppable": True, "members": [mrow(2), mrow(3)]}
+        target = {"kind": "process_group", "members": [ref(1), ref(2), ref(3)]}
+        # Fenêtre gagnée, exclu, sous le pré-filtre : vivant et identique.
+        self.assertEqual(self.check(target, self.index(grp), "alive")["error"],
+                         "toujours_en_marche")
+        # Devenu inaccessible : état impossible à établir.
+        self.assertEqual(self.check(target, self.index(grp), "unknown")["error"],
+                         "etat_inconnu")
+        self.assertEqual(self.check(target, self.index(grp), "changed")["error"],
+                         "token_mismatch")
+
+    def test_nouveau_membre_dans_le_groupe_refuse(self):
+        grp = {"kind": "process_group", "stoppable": True,
+               "members": [mrow(1), mrow(2), mrow(9)]}
+        res = self.check({"kind": "process_group", "members": [ref(1), ref(2)]},
+                         self.index(grp))
+        self.assertEqual(res["error"], "nouveau_membre")
+
+    def test_sessions_d_agents_jamais_arretees_ensemble(self):
+        grp = {"kind": "process_group", "stoppable": False,
+               "members": [mrow(1), mrow(2)]}
+        res = self.check({"kind": "process_group", "members": [ref(1), ref(2)]},
+                         self.index(grp))
+        self.assertEqual(res["error"], "pas_d_arret_collectif")
+        # Une session seule, elle, s'arrête (D2).
+        self.assertTrue(self.check({"kind": "process", "members": [ref(1)]},
+                                   self.index(grp))["ok"])
+
+    def test_compose_b_nouvellement_connecte_aucun_arret(self):
+        line = {"kind": "container", "members": [
+            cmember("a", protections=["connected"]), cmember("b", protections=["connected"])]}
+        res = self.check({"kind": "container", "members": [
+            cref("a", protections=["connected"]), cref("b")]},
+            self.index(containers=[line]))
+        self.assertEqual((res["error"], res["member"]), ("nouvelle_protection", "b"))
+
+    def test_conteneur_exclu_entre_temps_aucun_arret_du_projet(self):
+        line = {"kind": "container", "members": [cmember("a")]}
+        res = self.check({"kind": "container", "members": [cref("a"), cref("b")]},
+                         self.index(containers=[line]), "alive")
+        self.assertEqual((res["error"], res["member"]), ("toujours_en_marche", "b"))
+
+    def test_conteneur_recree_dans_le_projet_refuse(self):
+        line = {"kind": "container", "members": [cmember("a"), cmember("c")]}
+        res = self.check({"kind": "container", "members": [cref("a"), cref("b")]},
+                         self.index(containers=[line]), "gone")
+        self.assertEqual(res["error"], "nouveau_membre")
+
+
+class TestBatchRun(unittest.TestCase):
+    """Exécution réelle sur des processus créés pour l'essai, jamais sur le poste."""
+
+    def spawn(self, argv, ready=False):
+        import subprocess
+        child = subprocess.Popen(argv, stdout=subprocess.PIPE if ready else None)
+        self.addCleanup(lambda: child.stdout and child.stdout.close())
+        self.addCleanup(child.wait)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        if ready:
+            child.stdout.readline()
+        return child
+
+    def setUp(self):
+        self.saved = (gs.scan, gs.systemd_user_service_pids)
+        gs.systemd_user_service_pids = lambda: set()
+        self.addCleanup(lambda: setattr(gs, "scan", self.saved[0]))
+        self.addCleanup(lambda: setattr(gs, "systemd_user_service_pids", self.saved[1]))
+
+    def analysis(self, *pids):
+        rows = [mrow(pid, gs.kill_token(gs.live_info(pid)[1])) for pid in pids]
+        gs.scan = lambda cfg: {"sections": {"server": rows}}
+        return {r["pid"]: r for r in rows}
+
+    def test_arret_de_plusieurs_cibles_et_resistance(self):
+        a = self.spawn(["sleep", "30"])
+        b = self.spawn(["sleep", "30"])
+        # Il annonce qu'il ignore SIGTERM avant qu'on le lui envoie : sans ça,
+        # un démarrage lent de Python rendrait le test aléatoire.
+        tenace = self.spawn([sys.executable, "-c", "import signal, sys, time; "
+                             "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                             "print('pret', flush=True); time.sleep(30)"], ready=True)
+        rows = self.analysis(a.pid, b.pid, tenace.pid)
+        targets = [{"kind": "process", "members": [ref(p, rows[p]["kill_token"])]}
+                   for p in (a.pid, b.pid, tenace.pid)]
+        targets.append({"kind": "process", "members": [ref(a.pid, "faux")]})
+        res = gs.do_batch({"targets": targets}, CFG, 0.5)
+        r = res["results"]
+        self.assertEqual([x["result"] for x in r[:3]], ["stopped", "stopped", "still_alive"])
+        self.assertEqual(r[2]["still_alive"][0]["token"], rows[tenace.pid]["kill_token"])
+        self.assertEqual(r[3]["error"], "token_mismatch")
+        self.assertIsNotNone(a.wait(timeout=2))
+        self.assertIsNone(tenace.poll(), "il a résisté : l'arrêt forcé reste à proposer")
+
+    def test_batch_invalide(self):
+        self.assertEqual(gs.do_batch({"targets": []}, CFG, 0.5)["error"], "batch_invalide")
+        self.assertEqual(gs.do_batch([], CFG, 0.5)["error"], "batch_invalide")
+
+
 class FakeProc:
     """Processus imité pour scan() : seuls les appels réellement faits par le
     moteur existent. Les PID sont au-delà de pid_max : os.getpgid() échoue."""
@@ -962,7 +1157,7 @@ class TestScanEndToEnd(unittest.TestCase):
     VTE = APP + "app-org.gnome.Terminal.slice/vte-spawn-1f2e3d4c-aaaa.scope"
 
     def setUp(self):
-        self.procs, self.cgroups, self.ports, self.served = [], {}, {}, {}
+        self.procs, self.cgroups, self.ports, self.busy = [], {}, {}, set()
         self.wins, self.window_ok, self.main_pids, self.desktop = set(), True, set(), set()
         self.projects = {}
         saved = {}
@@ -972,7 +1167,7 @@ class TestScanEndToEnd(unittest.TestCase):
         patch("process_iter", lambda fields=None: list(self.procs), gs.psutil)
         patch("read_vmswap", lambda pid: self.by_pid[pid].swap)
         patch("window_pids", lambda: (self.wins, self.window_ok))
-        patch("listening_ports", lambda: (self.ports, set(), self.served))
+        patch("listening_ports", lambda: (self.ports, self.busy))
         patch("systemd_user_service_pids", lambda: self.main_pids)
         patch("desktop_app_binaries", lambda: self.desktop)
         patch("load_ignored", lambda: {"commands": [], "projects": [], "once": []})
@@ -1083,7 +1278,7 @@ class TestScanEndToEnd(unittest.TestCase):
         self.projects = {"/home/u/site": 1}
         php = self.add("php8.3", ["php", "-S", "127.0.0.1:8080"], exe="/usr/bin/php8.3",
                        cwd="/home/u/site", port=8080, age=20 * 60, cgroup=self.TMUX)
-        self.served = {php.pid: {8080}}
+        self.busy = {8080}
         self.scan()
         self.assertFalse(self.rows[php.pid]["confirmed"])
         self.assertIn("connexion en cours", self.rows[php.pid]["reasons"])

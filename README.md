@@ -166,6 +166,30 @@ avant le premier arrêt : si un seul conteneur a changé, rien n'est arrêté. L
 arrêts partent ensuite en même temps, pour que l'attente d'un conteneur lent ne
 s'additionne pas à celle des autres.
 
+### Arrêt par lot (`--batch`)
+
+L'arrêt depuis le menu, d'une ligne ou de plusieurs, passe par une seule voie :
+`ghostscan.py --batch '<json>'`, en un seul argument, jamais par un shell. Pour chaque
+cible, l'applet renvoie ce que l'analyse lui avait montré : jetons, « confirmé » ou non,
+et les protections de chaque membre (connexion en cours, connexions illisibles, mesure
+manquante, fenêtre, signal fenêtre perdu, service). Le moteur refait une analyse et
+refuse la cible si, pour un seul membre :
+
+- son identité a changé, ou il était confirmé et ne l'est plus ;
+- une protection est apparue (une connexion ouverte entre l'affichage et le clic) ;
+- c'est un service, quoi que dise la référence ;
+- un membre nouveau est entré dans la ligne (projet compose, application).
+
+Un membre absent de la nouvelle analyse est vérifié directement : seul un arrêt établi
+laisse partir les autres. Vivant mais plus listé (il a ouvert une fenêtre, il a été
+exclu), inaccessible ou recréé, il bloque toute la ligne. Les processus reçoivent leur
+signal d'arrêt ensemble, avec une seule attente commune ; les conteneurs s'arrêtent en
+parallèle. Le résultat est rendu cible par cible.
+
+Vérifié en conditions réelles le 2026-12-24 sur un serveur d'essai : jeton falsifié
+refusé ; connexion ouverte entre l'analyse et l'arrêt → refusé (« plus confirmé ») ;
+connexion fermée → arrêté ; second envoi → « déjà arrêté ».
+
 ## Réglages
 
 Clic droit sur l'applet → **Configurer**. Intervalle d'analyse (60 s par défaut),
@@ -193,7 +217,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-93 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+110 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
