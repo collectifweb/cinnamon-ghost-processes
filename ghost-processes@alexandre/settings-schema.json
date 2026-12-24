@@ -135,6 +135,6 @@
     },
     "ignored-info": {
         "type": "label",
-        "description": "Les exclusions se gèrent depuis le menu de l'applet, par un clic sur « Ignorer ». Elles sont conservées dans ~/.config/ghost-processes/ignored.json."
+        "description": "Une ligne s'exclut par son bouton « Ne plus signaler », et se réactive dans le sous-menu « Exclusions » du menu de l'applet. Les exclusions sont conservées dans ~/.config/ghost-processes/ignored.json."
     }
 }

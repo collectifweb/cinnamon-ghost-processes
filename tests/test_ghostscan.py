@@ -774,6 +774,16 @@ class TestContainerGroups(ContainerHarness):
         self.assertEqual([m["service"] for m in line["members"]],
                          ["wordpress", "cli"])
 
+    def test_exclusion_au_nouveau_format_et_nom_retrouve(self):
+        self.wp_env()
+        sig = self.lines()["wp-env-siteweb-9d5bbd42"]["ignore_signature"]
+        ignored = {"commands": [{"sig": sig, "label": None, "kind": "compose",
+                                 "added_at": 1.0}], "projects": [], "once": []}
+        found = {}
+        rows = gs.scan_containers(CFG, set(), ignored, self.NOW, found)
+        self.assertEqual(rows, [])
+        self.assertEqual(found, {sig: "wp-env-siteweb-9d5bbd42"})
+
     def test_un_projet_compte_pour_un_fantome(self):
         self.wp_env()
         rows = gs.scan_containers(CFG, set(), NO_IGNORE, self.NOW)
@@ -840,6 +850,73 @@ def prow(pid, name="slack", category="desktop_service", cost=100 * MB, confirmed
             "origin": origin, "origin_reason": None, "estimated": estimated,
             "stoppable": stoppable, "scope": scope, "program": program or name,
             "exe": exe}
+
+
+class TestExclusions(unittest.TestCase):
+    """Deux formats cohabitent ; seule une action explicite écrit le fichier."""
+
+    def data(self):
+        return {"commands": ["ancienne", {"sig": "nommee", "label": "vite (projet)",
+                                          "kind": "process", "added_at": 5.0},
+                             "ancienne", {"pas": "valide"}],
+                "projects": ["/home/u/projet"], "once": []}
+
+    def test_lecture_des_deux_formats(self):
+        d = self.data()
+        self.assertEqual(gs.ignored_sigs(d), {"ancienne", "nommee"})
+        for sig in ("ancienne", "nommee"):
+            self.assertEqual(gs.is_ignored({"ignore_signature": sig, "project": None,
+                                            "pid": 1, "create_time": 1.0}, d), "command")
+
+    def test_ajout_nomme_et_ancienne_entree_completee_en_place(self):
+        d = gs.apply_exclusions(self.data(), {
+            "add": [{"sig": "neuve", "label": "chrome", "kind": "process"},
+                    {"sig": "ancienne", "label": "serveur (python)", "kind": "process"},
+                    {"sig": 42}]}, 100.0)
+        self.assertEqual([e if isinstance(e, str) else e["sig"] for e in d["commands"]],
+                         ["ancienne", "nommee", "neuve"], "dédoublonné, ordre gardé")
+        self.assertEqual(d["commands"][0], {"sig": "ancienne", "label": "serveur (python)",
+                                            "kind": "process", "added_at": 100.0})
+        self.assertEqual(d["commands"][1]["added_at"], 5.0, "date d'origine gardée")
+
+    def test_entree_sans_nom_reste_une_chaine(self):
+        d = gs.apply_exclusions(self.data(), {"add": [{"sig": "neuve"}]}, 100.0)
+        self.assertEqual(d["commands"][0], "ancienne",
+                         "lisible aussi par une version précédente du moteur")
+
+    def test_noms_retrouves_sans_ecraser_un_nom_enregistre(self):
+        d = gs.apply_exclusions(self.data(), {"labels": {
+            "ancienne": "vite (visionneuse)", "nommee": "autre chose"}}, 100.0)
+        self.assertEqual(d["commands"][0]["label"], "vite (visionneuse)")
+        self.assertEqual(d["commands"][1]["label"], "vite (projet)")
+
+    def test_reactiver(self):
+        d = gs.apply_exclusions(self.data(), {"remove": ["nommee", "/home/u/projet"]}, 100.0)
+        self.assertEqual(gs.ignored_sigs(d), {"ancienne"})
+        self.assertEqual(d["projects"], [])
+
+    def test_vue_du_menu(self):
+        view = gs.exclusions_view(self.data(), {"ancienne": "vite (visionneuse)"})
+        self.assertEqual([(v["sig"], v["label"], v["label_found"], v["kind"]) for v in view], [
+            ("ancienne", "vite (visionneuse)", True, None),
+            ("nommee", "vite (projet)", False, "process"),
+            ("ancienne", "vite (visionneuse)", True, None),
+            ("/home/u/projet", "projet", False, "project")])
+
+    def test_fichier_illisible_ou_mal_forme(self):
+        saved = gs.IGNORED_PATH
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            gs.IGNORED_PATH = os.path.join(tmp, "ignored.json")
+            try:
+                with open(gs.IGNORED_PATH, "w") as fh:
+                    fh.write('{"commands": "pas une liste", "once": null}')
+                self.assertEqual(gs.load_ignored(), {"commands": [], "projects": [], "once": []})
+                with open(gs.IGNORED_PATH, "w") as fh:
+                    fh.write("[1, 2]")
+                self.assertEqual(gs.load_ignored()["commands"], [])
+            finally:
+                gs.IGNORED_PATH = saved
 
 
 class TestProcessGroups(unittest.TestCase):
@@ -1190,6 +1267,27 @@ class TestScanEndToEnd(unittest.TestCase):
         res = gs.scan(dict(CFG, containers=False))
         self.rows = {r["pid"]: r for s in res["sections"].values() for r in s}
         return res
+
+    def test_une_analyse_n_ecrit_jamais_les_exclusions(self):
+        self.projects = {"/home/u/visionneuse": 1}
+        vite = self.add("node", ["node", "/home/u/visionneuse/node_modules/.bin/vite"],
+                        exe="/usr/bin/node", cwd="/home/u/visionneuse", port=5181,
+                        age=32 * HOUR, cgroup=self.TMUX)
+        self.scan()
+        sig = self.rows[vite.pid]["ignore_signature"]
+        writes = []
+        saved = (gs.load_ignored, gs.save_ignored)
+        gs.load_ignored = lambda: {"commands": [sig], "projects": [], "once": []}
+        gs.save_ignored = lambda data: writes.append(data)
+        try:
+            res = self.scan()
+        finally:
+            gs.load_ignored, gs.save_ignored = saved
+        self.assertNotIn(vite.pid, self.rows)
+        self.assertEqual(writes, [])
+        self.assertEqual(res["exclusions"], [{"sig": sig, "label": "visionneuse (node)",
+                                              "label_found": True, "kind": None,
+                                              "added_at": None}])
 
     def test_poste_type(self):
         self.projects = {"/home/u/visionneuse": 1, "/home/u/aparte": 1,

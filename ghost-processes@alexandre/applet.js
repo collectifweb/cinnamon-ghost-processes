@@ -45,6 +45,14 @@ const SECONDARY = 184;
 // les thèmes clairs comme sombres).
 const ACCENT = "#e07a5f";
 
+// Compteur au-delà du seuil `warn-mb` : une pastille, pas du texte orange
+// (2,48:1 sur un panneau clair). Texte sombre sur orange : 5,7:1 sur les deux.
+const WARN_STYLE = "background-color: " + ACCENT + "; color: #1d1d21; border-radius: 4px;"
+    + " padding: 0 4px;";
+
+const EXCLUSION_KINDS = { process: "processus", container: "conteneur",
+    compose: "projet compose", project: "dossier de projet" };
+
 const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août",
     "sept.", "oct.", "nov.", "déc."];
 
@@ -329,13 +337,9 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         refresh.connect("activate", () => this._scan(true));
         this.menu.addMenuItem(refresh);
 
-        let ignoredItem = new PopupMenu.PopupIconMenuItem(
-            "Gérer les exclusions…", "edit-clear", St.IconType.SYMBOLIC);
-        ignoredItem.connect("activate", () => {
-            GLib.spawn_command_line_async(
-                "xdg-open " + GLib.get_home_dir() + "/.config/ghost-processes");
-        });
-        this.menu.addMenuItem(ignoredItem);
+        this._exclusions = new PopupMenu.PopupSubMenuMenuItem("Exclusions");
+        this._exclusions.actor.hide();
+        this.menu.addMenuItem(this._exclusions);
 
         this._renderSelectBar();
     }
@@ -463,9 +467,13 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             item.addActor(stop, { expand: false });
         }
 
-        if (row.ignore_signature) {
-            item.addActor(iconButton("list-remove", "Ne plus signaler " + row.display_name,
-                () => this._ignore(row)), { expand: false });
+        if (row.ignore_signature || (row.kind === "process_group"
+                && row.members.every((m) => m.ignore_signature))) {
+            let label = row.kind === "process_group"
+                ? "Ne plus signaler les " + row.members.length + " processus de " + row.display_name
+                : "Ne plus signaler " + row.display_name;
+            item.addActor(iconButton("list-remove", label, () => this._ignore(row)),
+                { expand: false });
         }
 
         return item;
@@ -488,6 +496,10 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         } else {
             this.set_applet_label("");
         }
+        // Au-delà du seuil, le compteur passe en alerte ; il redevient normal
+        // en redescendant.
+        let warn = total > 0 && total > this.warn_mb * MB;
+        if (this._applet_label) this._applet_label.set_style(warn ? WARN_STYLE : null);
 
         this._setIcon(count > 0 ? "found" : "idle");
 
@@ -496,6 +508,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             ? "Aucun fantôme détecté"
             : count + " fantôme" + (count > 1 ? "s" : "")
               + " — " + formatSize(total) + " récupérables";
+        if (warn) tip += " (au-delà du seuil d'alerte de " + formatSize(this.warn_mb * MB) + ")";
         if (!data.window_signal_ok)
             tip += "\nSignal fenêtre indisponible : aucun processus n'est confirmé "
                 + "(les conteneurs restent jugés).";
@@ -614,6 +627,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         });
 
         this._renderSelectBar();
+        this._renderExclusions(data);
 
         // Le focus clavier suit l'élément sur lequel on vient d'agir : le menu
         // est reconstruit, l'ancien bouton n'existe plus.
@@ -622,6 +636,41 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             this._focusAfter = null;
             if (target) target.grab_key_focus();
         }
+    }
+
+    _renderExclusions(data) {
+        let sub = this._exclusions;
+        sub.menu.removeAll();
+        let list = data.exclusions || [];
+        if (!list.length) {
+            sub.actor.hide();
+            return;
+        }
+        sub.actor.show();
+        sub.label.text = "Exclusions  (" + list.length + ")";
+        list.forEach((ex) => {
+            let item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+            let box = new St.BoxLayout({ vertical: true, style: "padding: 2px 0;" });
+            let name = ex.label || "Exclusion sans nom";
+            box.add(new St.Label({ text: name }));
+            let bits = [EXCLUSION_KINDS[ex.kind] || "commande"];
+            if (ex.added_at) bits.push("exclu " + formatStart(ex.added_at));
+            // Faite avant que l'applet retienne les noms, et pas croisée depuis :
+            // la signature seule permet de la reconnaître.
+            if (!ex.label) bits.push("ancienne, signature " + ex.sig.slice(0, 8));
+            box.add(new St.Label({ text: bits.join("  ·  "), style: "font-size: 0.85em;",
+                opacity: SECONDARY }));
+            item.addActor(box, { expand: true });
+            let btn = new St.Button({ label: "Réactiver", can_focus: true,
+                style: "padding: 2px 8px;", accessible_name: "Réactiver " + name });
+            new Tooltips.Tooltip(btn, "Signaler de nouveau " + name);
+            btn.connect("clicked", () => {
+                this._exclude({ remove: [ex.sig] }, name + " sera de nouveau signalé.");
+                return Clutter.EVENT_STOP;
+            });
+            item.addActor(btn, { expand: false });
+            sub.menu.addMenuItem(item);
+        });
     }
 
     _selectedRows() {
@@ -942,15 +991,31 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     _ignore(row) {
         // Portée « commande » : la signature est normalisée, donc elle survit à
         // un changement de port aléatoire tout en distinguant deux process du
-        // même projet.
-        let args = this._helperArgs(["--ignore-add", row.ignore_signature]);
-        this._runHelper(args, (res, err) => {
+        // même projet. Un groupe s'exclut membre par membre.
+        let kind = row.kind === "container"
+            ? (row.members.length > 1 ? "compose" : "container") : "process";
+        let entries = row.kind === "process_group"
+            ? row.members.map((m) => ({ sig: m.ignore_signature, label: m.display_name, kind: "process" }))
+            : [{ sig: row.ignore_signature, label: row.display_name, kind: kind }];
+        this._exclude({ add: entries },
+            row.display_name + " ne sera plus signalé. Réactivable dans « Exclusions ».");
+    }
+
+    // Seule écriture des exclusions : sur un clic. Les noms retrouvés par
+    // l'analyse pour les anciennes exclusions partent avec, pour être retenus ;
+    // l'analyse, elle, n'écrit jamais.
+    _exclude(spec, message) {
+        let labels = {};
+        ((this._shown && this._shown.exclusions) || []).forEach((ex) => {
+            if (ex.label_found) labels[ex.sig] = ex.label;
+        });
+        spec.labels = labels;
+        this._runHelper(this._helperArgs(["--exclude", JSON.stringify(spec)]), (res, err) => {
             if (err || !res || !res.ok) {
                 Main.notifyError("Processus fantômes", "Exclusion impossible");
                 return;
             }
-            Main.notify("Processus fantômes",
-                row.display_name + " ne sera plus signalé.");
+            Main.notify("Processus fantômes", message);
             this._scan(true);
         });
     }

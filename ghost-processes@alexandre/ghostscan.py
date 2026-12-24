@@ -715,9 +715,82 @@ def load_ignored():
             data = json.load(fh)
     except (OSError, ValueError):
         return {"commands": [], "projects": [], "once": []}
+    if not isinstance(data, dict):
+        data = {}
     for key in ("commands", "projects", "once"):
-        data.setdefault(key, [])
+        if not isinstance(data.get(key), list):
+            data[key] = []
     return data
+
+
+def command_entries(ignored):
+    """Exclusions par commande, dans les deux formats qui cohabitent : une
+    signature seule (avant le 2026-12-24) ou {sig, label, kind, added_at}."""
+    out = []
+    for e in ignored["commands"]:
+        if isinstance(e, str):
+            out.append({"sig": e, "label": None, "kind": None, "added_at": None})
+        elif isinstance(e, dict) and isinstance(e.get("sig"), str):
+            out.append({"sig": e["sig"], "label": e.get("label"), "kind": e.get("kind"),
+                        "added_at": e.get("added_at")})
+    return out
+
+
+def ignored_sigs(ignored):
+    return {e["sig"] for e in command_entries(ignored)}
+
+
+def apply_exclusions(data, spec, now):
+    """Seule écriture des exclusions, sur une action explicite : ajout, retrait
+    (« Réactiver »), et noms retrouvés pour les anciennes entrées. Une analyse
+    n'écrit jamais : elle pourrait rétablir ce qu'on vient de retirer."""
+    entries = command_entries(data)
+    by_sig = {}
+    for e in entries:
+        by_sig.setdefault(e["sig"], e)          # dédoublonné par signature
+    order = list(dict.fromkeys(e["sig"] for e in entries))
+    for sig, label in (spec.get("labels") or {}).items():
+        e = by_sig.get(sig)
+        if e and not e["label"] and isinstance(label, str):
+            e["label"] = label
+    for item in spec.get("add") or []:
+        sig = item.get("sig") if isinstance(item, dict) else None
+        if not isinstance(sig, str) or not sig:
+            continue
+        old = by_sig.get(sig) or {}
+        by_sig[sig] = {"sig": sig, "label": item.get("label") or old.get("label"),
+                       "kind": item.get("kind") or old.get("kind"),
+                       "added_at": old.get("added_at") or now}
+        if sig not in order:
+            order.append(sig)
+    remove = {r for r in (spec.get("remove") or []) if isinstance(r, str)}
+    # Une ancienne entrée restée sans nom reste une chaîne : lisible aussi par
+    # une version précédente du moteur.
+    data["commands"] = [
+        by_sig[s] if (by_sig[s]["label"] or by_sig[s]["kind"] or by_sig[s]["added_at"]) else s
+        for s in order if s not in remove]
+    data["projects"] = [p for p in data["projects"] if p not in remove]
+    return data
+
+
+KIND_OF_EXCLUSION = ("process", "container", "compose")
+
+
+def exclusions_view(ignored, found):
+    """Les exclusions pour le menu. Le nom d'une ancienne entrée sans nom est
+    pris dans l'analyse quand elle l'a croisée (`label_found`), sans l'écrire."""
+    out = []
+    for e in command_entries(ignored):
+        label = e["label"] or found.get(e["sig"])
+        out.append({"sig": e["sig"], "label": label,
+                    "label_found": not e["label"] and e["sig"] in found,
+                    "kind": e["kind"] if e["kind"] in KIND_OF_EXCLUSION else None,
+                    "added_at": e["added_at"]})
+    for path in ignored["projects"]:
+        if isinstance(path, str):
+            out.append({"sig": path, "label": os.path.basename(path.rstrip("/")) or path,
+                        "label_found": False, "kind": "project", "added_at": None})
+    return out
 
 
 def save_ignored(data):
@@ -729,7 +802,7 @@ def save_ignored(data):
 
 
 def is_ignored(info, ignored):
-    if info["ignore_signature"] in ignored["commands"]:
+    if info["ignore_signature"] in ignored_sigs(ignored):
         return "command"
     if info["project"] and info["project"] in ignored["projects"]:
         return "project"
@@ -917,6 +990,7 @@ def scan(cfg):
     service_pids = systemd_user_service_pids()
     desktop_bins = desktop_app_binaries()
     ignored = load_ignored()
+    found = {}      # signature exclue → nom, croisé pendant cette analyse
 
     protected = set()
     for pid, meta in procs.items():
@@ -1010,6 +1084,8 @@ def scan(cfg):
         info["ignore_signature"] = ignore_signature(info)
         skip = is_ignored(info, ignored)
         if skip:
+            if skip == "command":
+                found.setdefault(info["ignore_signature"], display_name(info))
             continue
         candidates.append(info)
 
@@ -1036,9 +1112,11 @@ def scan(cfg):
     entries = [i for i in candidates if i["category"]]
     entries.sort(key=lambda i: -(i["uss"] + i["swap"]))
 
-    containers = (scan_containers(cfg, busy_ports, ignored, now)
+    containers = (scan_containers(cfg, busy_ports, ignored, now, found)
                   if cfg["containers"] else [])
-    return build_output(entries, containers, window_ok, started, cfg)
+    result = build_output(entries, containers, window_ok, started, cfg)
+    result["exclusions"] = exclusions_view(ignored, found)
+    return result
 
 
 def docker_state(cfg, containers):
@@ -1101,7 +1179,7 @@ def container_reasons(row):
     return reasons
 
 
-def scan_containers(cfg, busy_ports, ignored, now):
+def scan_containers(cfg, busy_ports, ignored, now, found=None):
     """Conteneurs Docker oubliés.
 
     Une seule règle, conjonctive : le conteneur tourne, personne n'y est connecté,
@@ -1161,10 +1239,15 @@ def scan_containers(cfg, busy_ports, ignored, now):
             "age": age,
         }
         row["ignore_signature"] = container_signature(row)
-        if row["ignore_signature"] in ignored["commands"]:
+        sigs = ignored_sigs(ignored)
+        if found is None:
+            found = {}
+        if row["ignore_signature"] in sigs:
+            found.setdefault(row["ignore_signature"], row["name"])
             continue
-        if (row["compose_project"]
-                and compose_signature(row["compose_project"]) in ignored["commands"]):
+        compose_sig = row["compose_project"] and compose_signature(row["compose_project"])
+        if compose_sig and compose_sig in sigs:
+            found.setdefault(compose_sig, row["compose_project"])
             continue
         if row["project_dir"] and row["project_dir"] in ignored["projects"]:
             continue
@@ -2005,6 +2088,9 @@ def main():
     ap.add_argument("--ignore-project", metavar="PATH")
     ap.add_argument("--ignore-once", metavar="PID:CREATE_TIME")
     ap.add_argument("--ignore-remove", metavar="SIG")
+    ap.add_argument("--exclude", metavar="JSON",
+                    help='exclusions, en une demande : {"add": [{"sig", "label", "kind"}], '
+                         '"remove": [sig], "labels": {sig: nom}} (voie du menu)')
     ap.add_argument("--ignore-list", action="store_true")
     ap.add_argument("--hog-mb", type=float, default=250.0)
     ap.add_argument("--prefilter-ratio", type=float, default=0.5)
@@ -2068,10 +2154,20 @@ def main():
         out(load_ignored())
         return
 
-    if args.ignore_add or args.ignore_project or args.ignore_once or args.ignore_remove:
+    if (args.ignore_add or args.ignore_project or args.ignore_once or args.ignore_remove
+            or args.exclude is not None):
         data = load_ignored()
-        if args.ignore_add and args.ignore_add not in data["commands"]:
-            data["commands"].append(args.ignore_add)
+        spec = {"add": [{"sig": args.ignore_add}] if args.ignore_add else [],
+                "remove": [args.ignore_remove] if args.ignore_remove else []}
+        if args.exclude is not None:
+            try:
+                spec = json.loads(args.exclude)
+                if not isinstance(spec, dict):
+                    raise ValueError
+            except ValueError:
+                out({"ok": False, "error": "exclude_invalide"})
+                return
+        data = apply_exclusions(data, spec, time.time())
         if args.ignore_project and args.ignore_project not in data["projects"]:
             data["projects"].append(args.ignore_project)
         if args.ignore_once:
@@ -2081,9 +2177,6 @@ def main():
             except ValueError:
                 out({"ok": False, "error": "bad_once_format"})
                 return
-        if args.ignore_remove:
-            data["commands"] = [c for c in data["commands"] if c != args.ignore_remove]
-            data["projects"] = [p for p in data["projects"] if p != args.ignore_remove]
         data["once"] = [e for e in data["once"] if psutil.pid_exists(e.get("pid", -1))]
         save_ignored(data)
         out({"ok": True, "ignored": data})

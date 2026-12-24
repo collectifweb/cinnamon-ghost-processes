@@ -210,21 +210,33 @@ connexion fermée → arrêté ; second envoi → « déjà arrêté ».
 
 Clic droit sur l'applet → **Configurer**. Intervalle d'analyse (60 s par défaut),
 seuil « gros consommateur », âges minimaux, délai avant arrêt forcé, surveillance
-des conteneurs et durée d'inactivité qui les fait remonter.
+des conteneurs et durée d'inactivité qui les fait remonter, regroupement.
+
+« Colorer le compteur au-delà de » (500 Mo par défaut) : au-dessus, le chiffre du
+panneau passe sur une pastille orange, texte sombre, lisible sur un panneau clair comme
+sombre ; il redevient normal en redescendant.
 
 Une analyse coûte environ 0,25 s. Le menu est de toute façon rafraîchi à chaque
 ouverture, quel que soit l'intervalle.
 
 ## Exclusions
 
-Le bouton « exclure » retient une signature **normalisée** : elle survit à un
-changement de port aléatoire (OpenDesign tire 40421 puis 36333) tout en distinguant
-deux processus différents d'un même projet. Elles vivent dans
-`~/.config/ghost-processes/ignored.json` et se retirent avec :
+Le bouton « Ne plus signaler » retient une signature **normalisée** : elle survit à
+un changement de port aléatoire (OpenDesign tire 40421 puis 36333) tout en distinguant
+deux processus différents d'un même projet. Un groupe s'exclut membre par membre, un
+projet compose en entier. Chaque exclusion garde le nom de la ligne, son genre et sa
+date ; le sous-menu **Exclusions (n)** les liste, chacune avec un bouton « Réactiver ».
+
+Elles vivent dans `~/.config/ghost-processes/ignored.json`. Les exclusions faites avant
+le 24 décembre 2026 n'y sont qu'une signature : le menu les nomme dès qu'une analyse
+croise la ligne qu'elles visent, et ce nom est enregistré au prochain clic sur une
+exclusion. Une analyse n'écrit jamais ce fichier : elle pourrait rétablir une exclusion
+qu'on vient de retirer. En ligne de commande :
 
 ```bash
 ghostscan.py --ignore-list
 ghostscan.py --ignore-remove <signature>
+ghostscan.py --exclude '{"add": [{"sig": "…", "label": "…"}], "remove": ["…"]}'
 ```
 
 ## Tests
@@ -233,7 +245,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-110 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+119 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
