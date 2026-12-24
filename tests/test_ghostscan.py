@@ -233,6 +233,42 @@ class TestDevRuntime(unittest.TestCase):
         self.assertTrue(gs.is_desktop_app("spotify", "/usr/share/spotify/spotify", bins))
 
 
+class TestDevCommand(unittest.TestCase):
+    """Le signal « commande de développement » ne lit que le programme et ses
+    premiers arguments, jamais le texte libre passé en argument."""
+
+    def test_vraies_commandes_de_dev_reconnues(self):
+        for argv in (["npm", "run", "dev"], ["pnpm", "dev"], ["yarn", "start"],
+                     ["npx", "vite"], ["node", "node_modules/.bin/vite"],
+                     ["node", "/p/node_modules/vite/bin/vite.js", "preview"],
+                     ["node", "--max-old-space-size=4096", "--inspect",
+                      "node_modules/.bin/vite"],
+                     ["python3", "manage.py", "runserver"], ["bun", "run", "dev"],
+                     ["python3", "-m", "flask", "run"]):
+            self.assertTrue(gs.is_dev_command(argv), argv)
+
+    def test_texte_libre_ignore(self):
+        consigne = ("Consigne du chef. Fais-le vite : lance le serveur de dev, "
+                    "start puis watch, et serve le résultat.")
+        self.assertFalse(gs.is_dev_command(
+            ["/home/u/.local/bin/claude", "--remote-control", "Projet : tâche",
+             "--name", "Projet : tâche", "--session-id", "6f0d9e69", consigne]))
+        self.assertFalse(gs.is_dev_command(["vim", "notes.md"]))
+
+    def test_session_claude_avec_vite_dans_la_consigne_jamais_confirmee(self):
+        # Cas réel du 2026-12-24 : session lancée par un autre agent dans tmux,
+        # port de contrôle à distance, dossier de projet, consigne avec « vite ».
+        # Elle était classée « serveur oublié » et comptée au panneau.
+        info = classify(make(
+            "claude", exe="/home/u/.local/bin/claude", cwd="/home/u/projet",
+            argv=["/home/u/.local/bin/claude", "--remote-control", "Projet : tâche",
+                  "--name", "Projet : tâche", "Consigne : fais-le vite puis relis le dev en cours"],
+            ports=[{"ip": "127.0.0.1", "port": 37073}], ppid=6148,
+            rss=122 * MB, age=50 * 60, project="/home/u/projet"))
+        self.assertIsNone(info["category"])
+        self.assertFalse(info["confirmed"])
+
+
 class TestEdgeCases(unittest.TestCase):
     def test_cwd_inaccessible(self):
         info = classify(make("node", exe="/usr/bin/node", cwd="",

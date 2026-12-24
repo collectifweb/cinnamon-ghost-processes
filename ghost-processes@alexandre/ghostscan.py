@@ -472,6 +472,25 @@ def is_dev_runtime(info):
     return False
 
 
+def is_dev_command(argv):
+    """La commande lance-t-elle un outil de développement (npm run dev, vite, runserver) ?
+
+    Seuls le programme et ses trois premiers arguments comptent, chacun comparé en
+    entier après réduction à son nom de base. Chercher les mots dans toute la ligne
+    faisait d'une session Claude un « serveur Vite oublié » : sa consigne, passée en
+    argument, contenait le mot français « vite ». Un argument avec des espaces est du
+    texte libre, jamais une commande.
+    """
+    kept = argv[:1] + [a for a in argv[1:] if not a.startswith("-")][:3]
+    for arg in kept:
+        if " " in arg:
+            continue
+        base = re.sub(r"\.(js|cjs|mjs|ts|py)$", "", os.path.basename(arg).lower())
+        if base in DEV_CMD_HINTS:
+            return True
+    return False
+
+
 def is_desktop_app(name, exe, desktop_bins):
     """Le processus correspond-il à une application installée ?
 
@@ -1025,7 +1044,7 @@ def classify(info, cfg, window_ok):
     reasons = []
     cost = info["uss"] + info["swap"]
     dev_exec = is_dev_runtime(info)
-    dev_cmd = any(h in (info["cmdline_raw"] or "").lower().split() for h in DEV_CMD_HINTS)
+    dev_cmd = is_dev_command(info["argv"])
     known_app = info["is_desktop_app"] or info["is_service"]
 
     info["category"] = None
