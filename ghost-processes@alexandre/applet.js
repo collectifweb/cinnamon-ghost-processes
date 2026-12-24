@@ -158,7 +158,7 @@ function contextLine(row) {
     let bits = [kindWord(row)];
     // Un groupe par nom (sessions) réunit des lancements sans rapport : ports
     // et âge sont ceux de chaque membre, pas du groupe.
-    let byName = row.kind === "process_group" && row.stoppable !== true;
+    let byName = row.kind === "process_group" && row.group_type === "names";
     if (row.ports && row.ports.length && !byName) {
         let ports = [];
         row.ports.forEach((p) => { if (ports.indexOf(p.port) < 0) ports.push(p.port); });
@@ -208,6 +208,7 @@ const REFUSALS = {
     etat_inconnu: "l'état d'un membre est impossible à établir",
     nouveau_membre: "un nouveau membre est apparu",
     unite_changee: "le groupe a changé",
+    devenu_groupe: "fait maintenant partie d'un groupe",
     pas_d_arret_collectif: "ne s'arrête que membre par membre",
     cible_invalide: "demande invalide",
     reference_invalide: "demande invalide",
@@ -273,7 +274,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         // create_time : un PID repris par un autre programme ne correspond plus.
         this._resisted = new Set();
         this._pending = new Set();  // lignes dont l'arrêt est en cours
-        this._armed = null;         // ligne non confirmée en attente du second clic
+        this._armed = null;         // { key, state } : ligne non confirmée en attente du second clic
         this._expanded = new Set(); // groupes dépliés (gardés d'une analyse à l'autre)
         this._selecting = false;
         this._selected = new Map(); // clé → état de la ligne quand elle a été cochée
@@ -432,7 +433,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         if (pending || this._selecting) return item;
 
         if (stoppable) {
-            let armed = this._armed === key;
+            let armed = !!this._armed && this._armed.key === key;
             let label = stopLabel(row);
             let stop;
             if (armed) {
@@ -458,7 +459,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                     if (row.confirmed) {
                         this._stop([row], false);
                     } else {
-                        this._armed = key;
+                        this._armed = { key: key, state: this._stateOf(row) };
                         this._focusAfter = "arm:" + key;
                         this._renderRows(this._shown);
                     }
@@ -574,22 +575,30 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         let out = [];
         this._visibleRows(data).forEach(({ row }) => {
             out.push(row);
-            if (row.kind === "process_group" && row.stoppable !== true) out.push(...row.members);
+            if (row.kind === "process_group" && row.group_type === "names") out.push(...row.members);
         });
         return out;
     }
 
-    _pruneSelection(data) {
+    // Une ligne cochée, ou armée par un premier clic, ne tient plus si elle a
+    // disparu, perdu sa confirmation ou gagné une protection : la décision avait
+    // été prise sur ce qu'on voyait, il faut la reprendre en voyant la nouvelle.
+    _stillAsDecided(current, key, before) {
+        let row = current.get(key);
+        if (!row || !isStoppable(row)) return false;
+        let now = this._stateOf(row);
+        return !((before.confirmed && !now.confirmed)
+            || now.protections.some((p) => before.protections.indexOf(p) < 0));
+    }
+
+    _pruneDecisions(data) {
         let current = new Map();
         this._unitRows(data).forEach((row) => current.set(rowKey(row), row));
         this._selected.forEach((before, key) => {
-            let row = current.get(key);
-            if (!row || !isStoppable(row)) { this._selected.delete(key); return; }
-            let now = this._stateOf(row);
-            if ((before.confirmed && !now.confirmed)
-                || now.protections.some((p) => before.protections.indexOf(p) < 0))
-                this._selected.delete(key);
+            if (!this._stillAsDecided(current, key, before)) this._selected.delete(key);
         });
+        if (this._armed && !this._stillAsDecided(current, this._armed.key, this._armed.state))
+            this._armed = null;
     }
 
     _renderRows(data) {
@@ -597,7 +606,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this._shown = data;
         this._focusCandidates = [];
         this._renderForce(data);
-        if (this._selecting) this._pruneSelection(data);
+        this._pruneDecisions(data);
 
         let buckets = { confirmed: [], watch: [], apps: [] };
         this._visibleRows(data).forEach((entry) => {
@@ -620,7 +629,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                     // Groupe d'application : l'unité d'arrêt est le groupe, ses
                     // membres sont montrés sans bouton. Groupe par nom (sessions) :
                     // affichage seulement, chaque membre s'arrête seul (D2).
-                    let unit = row.stoppable === true;
+                    let unit = row.group_type !== "names";
                     row.members.forEach((m) => sub.menu.addMenuItem(this._renderRow(m, 1, unit)));
                 }
             });
