@@ -255,6 +255,32 @@ class TestDevCommand(unittest.TestCase):
              "--name", "Projet : tâche", "--session-id", "6f0d9e69", consigne]))
         self.assertFalse(gs.is_dev_command(["vim", "notes.md"]))
 
+    def test_sous_commande_seulement_juste_apres_le_programme(self):
+        self.assertTrue(gs.is_dev_command(["hugo", "serve"]))
+        self.assertTrue(gs.is_dev_command(["python3", "manage.py", "runserver"]))
+        self.assertFalse(gs.is_dev_command(["outil", "--name", "dev"]),
+                         "« dev » est la valeur d'une option, pas une sous-commande")
+        self.assertFalse(gs.is_dev_command(
+            ["/usr/bin/python3", "-I", "serveur.py", "--port", "8737"]))
+
+    def test_chemin_cite_dans_une_consigne_ne_fait_pas_un_runtime_de_dev(self):
+        consigne = "Relis /home/u/projet/node_modules/vite/dist et le .venv/ du projet"
+        info = make("claude", exe="/home/u/.local/share/claude/versions/2.1",
+                    argv=["/home/u/.local/bin/claude", "--name", "Projet", consigne])
+        self.assertFalse(gs.is_dev_runtime(info))
+        info = make("node", exe="/usr/bin/node",
+                    argv=["node", "/home/u/p/node_modules/.bin/vite"])
+        self.assertTrue(gs.is_dev_runtime(info), "le script d'un interpréteur compte")
+
+    def test_session_avec_chemin_de_dev_dans_la_consigne_jamais_confirmee(self):
+        info = classify(make(
+            "claude", exe="/home/u/.local/share/claude/versions/2.1", cwd="/home/u/p",
+            argv=["/home/u/.local/bin/claude", "--remote-control", "Projet",
+                  "Consigne : vérifie /home/u/p/node_modules/.bin/ avant de livrer"],
+            ports=[{"ip": "127.0.0.1", "port": 37073}], ppid=6148,
+            rss=122 * MB, age=50 * 60, project="/home/u/p"))
+        self.assertIsNone(info["category"])
+
     def test_session_claude_avec_vite_dans_la_consigne_jamais_confirmee(self):
         # Cas réel du 2026-12-24 : session lancée par un autre agent dans tmux,
         # port de contrôle à distance, dossier de projet, consigne avec « vite ».
@@ -503,6 +529,22 @@ class TestContainerPlumbing(ContainerHarness):
         row = self.scan()["opaque"]
         self.assertEqual(row["mem"], 0)
         self.assertIn("opaque", self.scan())
+
+    def test_activite_illisible_jamais_confirmee(self):
+        """Sans compteurs, la charge vaut zéro par défaut : un conteneur ancien
+        paraîtrait inactif sans que rien ne le prouve."""
+        cid = self.add("opaque", started_ago=5 * 86400)
+        del self.stats[cid]
+        row = self.scan()["opaque"]
+        self.assertFalse(row["confirmed"])
+        self.assertIn("activité illisible, jamais confirmé", row["reasons"])
+
+    def test_un_membre_illisible_garde_tout_le_projet(self):
+        cids = self.wp_env()
+        del self.stats[cids["cli"]]
+        line = self.lines()["wp-env-siteweb-9d5bbd42"]
+        self.assertFalse(line["confirmed"])
+        self.assertIn("activité illisible, jamais confirmé", line["reasons"])
 
     def test_ports_ipv4_et_ipv6_ne_comptent_qu_une_fois(self):
         cid = self.add("web", ports=())

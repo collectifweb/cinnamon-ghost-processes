@@ -97,11 +97,19 @@ DEV_EXEC_BASENAMES = {
     "cargo", "go", "java", "npm", "pnpm", "yarn", "vite", "webpack", "flask",
     "gunicorn", "uvicorn", "django-admin", "rails", "nodemon", "tsx", "ts-node",
 }
-DEV_CMD_HINTS = (
-    "npm", "pnpm", "yarn", "vite", "webpack", "next", "nuxt", "nodemon",
-    "flask", "uvicorn", "gunicorn", "django", "rails", "serve", "dev",
-    "runserver", "watch", "start",
-)
+# Un nom d'outil compte quand il est le programme lancé, ou le script d'un
+# interpréteur (`node node_modules/.bin/vite`, `python -m flask`).
+DEV_TOOLS = {
+    "npm", "pnpm", "yarn", "npx", "bunx", "vite", "webpack", "next", "nuxt",
+    "nodemon", "flask", "uvicorn", "gunicorn", "django", "django-admin", "rails",
+    "tsx", "ts-node",
+}
+# Une sous-commande générique ne compte que juste après le programme (`hugo
+# serve`, `bun run dev`, `manage.py runserver`) : ailleurs, « dev » ou « start »
+# peut être la valeur d'une option ou un mot d'une consigne.
+DEV_SUBCOMMANDS = {"dev", "start", "serve", "watch", "preview", "runserver"}
+# Programmes dont le vrai programme est le premier argument (le script).
+INTERPRETERS = {"node", "python", "python3", "bun", "deno", "ruby", "php"}
 
 # Arguments volatils retirés de la signature d'ignoré : sans cela, un port
 # aléatoire (OpenDesign tire 40421 puis 36333) rendrait la signature instable
@@ -451,44 +459,62 @@ def desktop_app_binaries():
     return _DESKTOP_CACHE["names"]
 
 
+def _base(path):
+    """Nom de base sans version ni extension : python3.12 -> python3, vite.js -> vite."""
+    base = os.path.basename(path or "").lower()
+    base = re.sub(r"\.(js|cjs|mjs|ts|py)$", "", base)
+    return re.sub(r"[-_]?\d+(\.\d+)*$", "", base)
+
+
+def _program_index(argv, exe):
+    """Position du vrai programme dans argv : 0, ou celle du script quand le
+    programme est un interpréteur. None pour un interpréteur sans script."""
+    if not argv:
+        return None
+    if _base(argv[0]) not in INTERPRETERS and _base(exe) not in INTERPRETERS:
+        return 0
+    for i, arg in enumerate(argv[1:], start=1):
+        if not arg.startswith("-"):
+            return i
+    return None
+
+
 def is_dev_runtime(info):
     """Le processus tourne-t-il sous un interpréteur ou un outil de développement ?
 
-    Pour un venv Python, `exe` pointe vers l'interpréteur système
-    (/usr/bin/python3.12) : le marqueur `.venv` n'apparaît que dans argv[0].
-    Il faut donc examiner l'exécutable ET la ligne de commande.
+    Seuls l'exécutable, argv[0] et le script d'un interpréteur sont examinés,
+    jamais le reste de la ligne : une consigne qui cite un chemin `/node_modules/`
+    ne fait pas d'une session un programme de développement. Pour un venv Python,
+    `exe` pointe vers l'interpréteur système (/usr/bin/python3.12) : le marqueur
+    `.venv` n'apparaît que dans argv[0], d'où l'examen des deux.
     """
     exe = info.get("exe") or ""
-    argv0 = info["argv"][0] if info.get("argv") else ""
-    blob = "%s %s" % (exe, info.get("cmdline_raw") or "")
-    if any(m in blob for m in DEV_EXEC_MARKERS):
+    argv = info.get("argv") or []
+    paths = [exe] + argv[:1]
+    idx = _program_index(argv, exe)
+    if idx:
+        paths.append(argv[idx])
+    if any(m in p for p in paths for m in DEV_EXEC_MARKERS):
         return True
-    for path in (exe, argv0):
-        base = os.path.basename(path or "")
-        # python3.12 -> python3, node-22 -> node
-        base = re.sub(r"[-_]?\d+(\.\d+)*$", "", base)
-        if base in DEV_EXEC_BASENAMES:
-            return True
-    return False
+    return any(_base(p) in DEV_EXEC_BASENAMES for p in (exe,) + tuple(argv[:1]))
 
 
-def is_dev_command(argv):
+def is_dev_command(argv, exe=""):
     """La commande lance-t-elle un outil de développement (npm run dev, vite, runserver) ?
 
-    Seuls le programme et ses trois premiers arguments comptent, chacun comparé en
-    entier après réduction à son nom de base. Chercher les mots dans toute la ligne
-    faisait d'une session Claude un « serveur Vite oublié » : sa consigne, passée en
-    argument, contenait le mot français « vite ». Un argument avec des espaces est du
+    Chercher les mots dans toute la ligne faisait d'une session Claude un « serveur
+    Vite oublié » : sa consigne, passée en argument, contenait le mot français
+    « vite ». On ne regarde donc que le programme (ou le script d'un interpréteur)
+    et l'argument qui le suit immédiatement. Un argument avec des espaces est du
     texte libre, jamais une commande.
     """
-    kept = argv[:1] + [a for a in argv[1:] if not a.startswith("-")][:3]
-    for arg in kept:
-        if " " in arg:
-            continue
-        base = re.sub(r"\.(js|cjs|mjs|ts|py)$", "", os.path.basename(arg).lower())
-        if base in DEV_CMD_HINTS:
-            return True
-    return False
+    idx = _program_index(argv, exe)
+    if idx is None or " " in argv[idx]:
+        return False
+    if _base(argv[idx]) in DEV_TOOLS:
+        return True
+    nxt = argv[idx + 1] if idx + 1 < len(argv) else ""
+    return " " not in nxt and _base(nxt) in DEV_SUBCOMMANDS
 
 
 def is_desktop_app(name, exe, desktop_bins):
@@ -868,7 +894,9 @@ def container_reasons(row):
     elif row["compose_project"]:
         reasons.append("projet %s" % row["compose_project"])
     reasons.append("démarré il y a %s" % human_duration(row["age"]))
-    if row["connected"]:
+    if not row["measured"]:
+        reasons.append("activité illisible, jamais confirmé")
+    elif row["connected"]:
         reasons.append("connexion en cours")
     elif row["idle_for"] >= 60:
         reasons.append("inutilisé depuis %s" % human_duration(row["idle_for"]))
@@ -966,7 +994,10 @@ def scan_containers(cfg, busy_ports, ignored, now):
         row["cpu_pct"] = round(rate * 100.0, 3)
         row["connected"] = connected
         row["idle_for"] = max(0.0, now - busy_at)
-        row["confirmed"] = row["idle_for"] >= cfg["container_idle"]
+        # Sans compteurs lisibles, la charge vaut zéro par défaut : le conteneur
+        # paraîtrait inactif sans que rien ne le prouve. Visible, jamais confirmé.
+        row["measured"] = stats is not None
+        row["confirmed"] = row["measured"] and row["idle_for"] >= cfg["container_idle"]
         row["kill_token"] = container_token(cid, started_at)
         row["reasons"] = container_reasons(row)
         rows.append(row)
@@ -1025,6 +1056,7 @@ def group_containers(rows):
             "age": min(m["age"] for m in members),
             "cpu_pct": round(sum(m["cpu_pct"] for m in members), 3),
             "connected": any(m["connected"] for m in members),
+            "measured": all(m["measured"] for m in members),
             "idle_for": min(m["idle_for"] for m in members),
             "confirmed": all(m["confirmed"] for m in members),
             "kill_token": None,
@@ -1044,7 +1076,7 @@ def classify(info, cfg, window_ok):
     reasons = []
     cost = info["uss"] + info["swap"]
     dev_exec = is_dev_runtime(info)
-    dev_cmd = is_dev_command(info["argv"])
+    dev_cmd = is_dev_command(info["argv"], info["exe"])
     known_app = info["is_desktop_app"] or info["is_service"]
 
     info["category"] = None

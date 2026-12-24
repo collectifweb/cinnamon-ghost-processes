@@ -231,7 +231,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             : count + " fantôme" + (count > 1 ? "s" : "")
               + " — " + formatSize(total) + " récupérables";
         if (!data.window_signal_ok)
-            tip += "\nSignal fenêtre indisponible : rien n'est confirmé.";
+            tip += "\nSignal fenêtre indisponible : aucun processus n'est confirmé "
+                + "(les conteneurs restent jugés).";
         // Sans cette ligne, « aucun conteneur » et « Docker en panne » donnent le
         // même écran vide, et rien ne dit si la surveillance tourne encore.
         tip += "\nDocker : " + describeDocker(data.docker);
@@ -283,7 +284,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         if (!data.window_signal_ok) {
             this._summary.label.text +=
-                "  — signal fenêtre indisponible, rien n'est confirmé";
+                "  — signal fenêtre indisponible : aucun processus confirmé";
         }
     }
 

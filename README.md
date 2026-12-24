@@ -169,16 +169,21 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-55 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+63 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
-conteneur sert encore, conteneur recréé entre l'analyse et l'arrêt.
+conteneur sert encore, conteneur recréé entre l'analyse et l'arrêt, session d'agent
+dont la consigne cite « vite » ou un chemin `node_modules`.
 
 ## Limites connues
 
-- Sans `wmctrl` ou sans `DISPLAY`, le signal « fenêtre » disparaît et **rien n'est
-  confirmé** : l'applet devient volontairement prudent plutôt que bavard.
+- Sans `wmctrl` ou sans `DISPLAY`, le signal « fenêtre » disparaît et **aucun
+  processus n'est confirmé** : l'applet devient volontairement prudent plutôt que
+  bavard. Les conteneurs, qui n'ont jamais de fenêtre, restent jugés sur leur
+  inactivité.
+- Un conteneur dont les compteurs du noyau sont illisibles reste affiché, mais n'est
+  jamais confirmé : sans mesure, rien ne prouve qu'il est inactif.
 - La détection est une heuristique. Un processus atypique peut être manqué, et un
   cas limite signalé à tort — d'où les suspects, jamais comptés au total, et le
   bouton d'exclusion.
