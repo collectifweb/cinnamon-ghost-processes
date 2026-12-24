@@ -38,24 +38,36 @@ Le compteur du panneau n'affiche que la mémoire des **fantômes confirmés** �
 jamais celle de vos applications de bureau ni de vos services. L'icône, un fantôme
 recoloré par le thème, dit l'état d'un coup d'œil : en contour quand il n'y a rien à
 signaler, pleine quand des fantômes sont confirmés, marquée d'un « ! » quand l'analyse
-a échoué. Le menu détaille six sections :
+a échoué.
 
-- **Serveurs locaux oubliés** — port ouvert, lancé depuis un projet, sans fenêtre
-- **Orphelins** — parent mort, lancé depuis un projet
-- **Conteneurs Docker** — en marche, mais inutilisés depuis assez longtemps
-- **Gros consommateurs** — au-dessus du seuil, sans fenêtre : signalés comme *suspects*
-- **Applications et services** — affichés avec leur coût, jamais comptés au total.
+Le menu s'ouvre sur un résumé (mémoire récupérable, heure de l'analyse), puis trois
+groupes :
+
+- **Fantômes confirmés**, ouvert d'office : les seuls qui comptent au total. Un
+  serveur local oublié (port ouvert, lancé depuis un projet, sans fenêtre), un
+  orphelin (parent mort, lancé depuis un projet), un conteneur Docker inutilisé depuis
+  assez longtemps.
+- **À surveiller** : les mêmes catégories quand une condition manque (trop récent,
+  connexion en cours, mesure indisponible), et les gros consommateurs sans fenêtre.
+- **Applications, services et sessions** : affichés avec leur coût, jamais comptés.
   Un service `systemd --user` n'a pas de bouton d'arrêt : il est lancé exprès, et
-  systemd le relancerait
-- **Sessions d'agents** — chaque session Claude ou Codex, sous son nom (`--name`,
-  `--remote-control`) ; jamais comptées, puisqu'arrêter une session coupe une
-  conversation. Leur mémoire est estimée (marquée « ≈ ») : la mesurer exactement
-  coûterait 90 ms pour 16 sessions
+  systemd le relancerait. Les sessions Claude ou Codex apparaissent sous leur nom
+  (`--name`, `--remote-control`) ; arrêter une session coupe une conversation. Leur
+  mémoire est estimée (marquée « ≈ ») : la mesurer exactement coûterait 90 ms pour
+  16 sessions.
 
-Chaque ligne indique le port, le projet, le PID, l'âge, le swap et les raisons du
-signalement, dont l'origine du processus (lancé dans tmux, dans un terminal, par une
-application ou par un service), lue dans son cgroup. Deux boutons : arrêter, ou
-exclure définitivement.
+Chaque ligne dit ce qu'elle est en mots (« serveur local · port 5181 · lancé il y a
+32 h · dans tmux »), puis pourquoi elle est signalée. La bulle d'aide du texte donne le
+détail : commande résumée, date de démarrage, PID, origine lue dans le cgroup. Un trait
+de couleur à gauche marque les confirmés.
+
+Deux boutons par ligne : arrêter, ou ne plus signaler. Un confirmé s'arrête d'un clic ;
+tout le reste demande un second clic sur « Arrêter ? ». **Sélectionner plusieurs…**
+ajoute une case aux lignes arrêtables, confirmés déjà cochés, sessions à cocher à la
+main, services jamais ; « Arrêter la sélection (N · taille) » envoie le tout en une
+demande. Le menu reste ouvert après une action : la ligne passe « arrêt en cours… »,
+puis une notification dit ce qui a été arrêté, refusé ou a résisté. Un processus qui
+résiste à l'arrêt propre fait apparaître « Forcer l'arrêt » en tête du menu.
 
 Les processus semblables se regroupent sur une ligne (deux réglages) :
 
@@ -65,6 +77,10 @@ Les processus semblables se regroupent sur une ligne (deux réglages) :
 - **par nom** : les programmes listés dans « Toujours regrouper ces programmes »
   (`claude, codex` par défaut). Pour l'affichage seulement : chaque processus reste
   arrêtable seul, jamais tous d'un coup.
+
+Un groupe se déplie (flèche devant son nom) et le reste d'une analyse à l'autre. Les
+membres d'un groupe d'application sont montrés sans bouton : leur unité d'arrêt est
+le groupe. Ceux d'un groupe par nom ont chacun le leur.
 
 Un groupe n'est confirmé que si chacun de ses membres l'est. Aucune ligne n'affiche la
 commande brute : le moteur n'en garde qu'un résumé fait de ce qu'il reconnaît

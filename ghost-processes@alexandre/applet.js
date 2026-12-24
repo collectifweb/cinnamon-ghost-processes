@@ -9,6 +9,8 @@
 const Applet = imports.ui.applet;
 const Settings = imports.ui.settings;
 const PopupMenu = imports.ui.popupMenu;
+const CheckBox = imports.ui.checkBox;
+const Tooltips = imports.ui.tooltips;
 const Mainloop = imports.mainloop;
 const GLib = imports.gi.GLib;
 const Gio = imports.gi.Gio;
@@ -20,21 +22,38 @@ const UUID = "ghost-processes@alexandre";
 const HELPER = GLib.get_home_dir() + "/.local/share/cinnamon/applets/" + UUID + "/ghostscan.py";
 const MB = 1024 * 1024;
 
-const SECTIONS = [
-    { key: "server", title: "Serveurs locaux oubliés" },
-    { key: "orphan", title: "Orphelins" },
-    { key: "container", title: "Conteneurs Docker" },
-    { key: "hog", title: "Gros consommateurs (suspects)" },
-    { key: "desktop_service", title: "Applications et services" },
-    { key: "agent", title: "Sessions d'agents" }
+// Sections du moteur, dans l'ordre où elles sont lues.
+const SECTIONS = ["server", "orphan", "container", "hog", "desktop_service", "agent"];
+
+// Le menu les répartit en trois groupes : ce qui compte d'abord, c'est
+// « confirmé ou pas », pas la catégorie technique.
+const GROUPS = [
+    { key: "confirmed", title: "Fantômes confirmés" },
+    { key: "watch", title: "À surveiller" },
+    { key: "apps", title: "Applications, services et sessions" }
 ];
+
+function groupOf(row, section) {
+    if (section === "desktop_service" || section === "agent") return "apps";
+    return row.confirmed ? "confirmed" : "watch";
+}
+
+// Texte secondaire : la couleur du texte du thème à 72 % d'opacité (7,0:1 sur
+// Mint-Y sombre, 4,96:1 sur Mint-Y clair), jamais un gris fixe.
+const SECONDARY = 184;
+// Repère des confirmés : un trait de couleur, pas du texte coloré (lisible sur
+// les thèmes clairs comme sombres).
+const ACCENT = "#e07a5f";
+
+const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août",
+    "sept.", "oct.", "nov.", "déc."];
 
 // Lignes de processus, membres des groupes compris : chaque processus garde
 // son propre jeton, et c'est lui que l'arrêt revalide.
 function processRows(data) {
     let out = [];
-    SECTIONS.forEach((def) => {
-        (data.sections[def.key] || []).forEach((row) => {
+    SECTIONS.forEach((key) => {
+        (data.sections[key] || []).forEach((row) => {
             if (row.kind === "process") out.push(row);
             else if (row.kind === "process_group") out.push(...row.members);
         });
@@ -42,9 +61,50 @@ function processRows(data) {
     return out;
 }
 
+// Identité d'une ligne d'un affichage à l'autre. Les jetons en font partie :
+// un processus relancé, ou un groupe dont un membre a changé, n'est plus la
+// même ligne, et ne garde ni sa sélection ni son arrêt en attente.
+function rowKey(row) {
+    if (row.kind === "process") return "p:" + row.pid + ":" + row.kill_token;
+    if (row.kind === "process_group")
+        return "g:" + row.group_key + ":" + row.members.map((m) => m.kill_token).sort().join(",");
+    return "c:" + row.members.map((m) => m.id + "@" + m.kill_token).sort().join(",");
+}
+
+// Arrêtable depuis le menu. Le moteur décide (service : `stoppable` faux) ; sans
+// jeton, l'identité n'est pas établie et il n'y a rien à arrêter.
+function isStoppable(row) {
+    if (row.kind === "container") return row.members.every((m) => m.kill_token);
+    if (row.kind === "process_group")
+        return row.stoppable === true && row.members.every((m) => m.kill_token);
+    return !!row.kill_token && row.stoppable !== false;
+}
+
+// L'état de référence transmis au moteur : la ligne telle qu'elle a été
+// présentée. Il ne dépend que de l'analyse affichée, jamais des clics.
+function memberRef(m) {
+    return { pid: m.pid, token: m.kill_token, confirmed: !!m.confirmed,
+             protections: m.protections || [] };
+}
+
+function targetOf(row) {
+    if (row.kind === "container")
+        return { kind: "container", members: row.members.map((m) => ({
+            id: m.id, token: m.kill_token, confirmed: !!m.confirmed,
+            protections: m.protections || [] })) };
+    if (row.kind === "process_group")
+        return { kind: "process_group", members: row.members.map(memberRef) };
+    return { kind: "process", members: [memberRef(row)] };
+}
+
 function formatSize(bytes) {
-    if (bytes >= 1024 * MB) return (bytes / (1024 * MB)).toFixed(1) + " Go";
+    if (bytes >= 1024 * MB) return (bytes / (1024 * MB)).toFixed(1).replace(".", ",") + " Go";
     return Math.round(bytes / MB) + " Mo";
+}
+
+function formatCost(row) {
+    // Mémoire estimée (sessions d'agents) : marquée comme telle.
+    return (row.estimated ? "≈ " : "") + formatSize(row.cost);
 }
 
 function describeDocker(state) {
@@ -61,6 +121,133 @@ function formatAge(seconds) {
     return seconds + " s";
 }
 
+function formatClock(date) {
+    let m = date.getMinutes();
+    return date.getHours() + " h " + (m < 10 ? "0" : "") + m;
+}
+
+function formatStart(epoch) {
+    let d = new Date(epoch * 1000);
+    return "le " + d.getDate() + " " + MONTHS[d.getMonth()] + " à " + formatClock(d);
+}
+
+function kindWord(row) {
+    if (row.kind === "container")
+        return row.members.length > 1
+            ? "projet compose · " + row.members.length + " conteneurs" : "conteneur";
+    if (row.kind === "process_group") return row.reasons[0];
+    switch (row.category) {
+        case "server": return "serveur local";
+        case "orphan": return "orphelin";
+        case "hog": return "gros consommateur";
+        case "agent": return "session d'agent";
+        default: return row.unit ? "service " + row.unit : "application";
+    }
+}
+
+// La ligne de contexte, en mots : ce qui permet de reconnaître la ligne.
+function contextLine(row) {
+    let bits = [kindWord(row)];
+    // Un groupe par nom (sessions) réunit des lancements sans rapport : ports
+    // et âge sont ceux de chaque membre, pas du groupe.
+    let byName = row.kind === "process_group" && row.stoppable !== true;
+    if (row.ports && row.ports.length && !byName) {
+        let ports = [];
+        row.ports.forEach((p) => { if (ports.indexOf(p.port) < 0) ports.push(p.port); });
+        bits.push((ports.length > 1 ? "ports " : "port ") + ports.slice(0, 3).join(", ")
+            + (ports.length > 3 ? "…" : ""));
+    }
+    if (row.project_name && row.display_name.indexOf(row.project_name) < 0)
+        bits.push(row.project_name);
+    if (!byName)
+        bits.push((row.kind === "container" ? "démarré" : "lancé") + " il y a " + formatAge(row.age));
+    if (row.origin === "tmux") bits.push("dans tmux");
+    else if (row.origin === "terminal") bits.push("dans un terminal");
+    if (row.swap > 0) bits.push("swap " + formatSize(row.swap));
+    return bits.join("  ·  ");
+}
+
+// La bulle ne porte que du détail : ce qui ne sert pas à reconnaître la ligne.
+function detailText(row) {
+    let lines = [];
+    if (row.command_summary) lines.push("Commande : " + row.command_summary);
+    if (row.started_at) lines.push("Démarré " + formatStart(row.started_at));
+    if (row.kind === "process") lines.push("PID " + row.pid);
+    else if (row.kind === "process_group")
+        lines.push("PID " + row.members.map((m) => m.pid).join(", "));
+    else lines.push(row.members.map((m) => (m.service || m.name) + " · " + m.short_id).join("\n"));
+    if (row.origin_reason) lines.push("Origine : " + row.origin_reason);
+    if (row.estimated) lines.push("Mémoire estimée (RSS + swap), jamais comptée");
+    return lines.join("\n");
+}
+
+function stopLabel(row) {
+    if (row.kind === "container")
+        return row.members.length > 1
+            ? "Arrêter le projet " + row.display_name + " (" + row.members.length + " conteneurs)"
+            : "Arrêter le conteneur " + row.display_name;
+    if (row.kind === "process_group")
+        return "Arrêter les " + row.members.length + " processus de " + row.display_name;
+    return "Arrêter " + row.display_name;
+}
+
+// Raisons de refus du moteur, en mots. Une raison inconnue est montrée telle quelle.
+const REFUSALS = {
+    token_mismatch: "a changé depuis l'analyse",
+    plus_confirme: "n'est plus confirmé",
+    service: "est un service : il ne s'arrête pas depuis l'applet",
+    toujours_en_marche: "un membre n'est plus listé mais fonctionne encore",
+    etat_inconnu: "l'état d'un membre est impossible à établir",
+    nouveau_membre: "un nouveau membre est apparu",
+    unite_changee: "le groupe a changé",
+    pas_d_arret_collectif: "ne s'arrête que membre par membre",
+    cible_invalide: "demande invalide",
+    reference_invalide: "demande invalide",
+    process_gone: "n'existe plus",
+    blacklisted: "est protégé",
+    uid_mismatch: "ne vous appartient pas",
+    access_denied: "permission refusée",
+    docker_unreachable: "Docker ne répond plus",
+    inspect_illisible: "réponse de Docker illisible"
+};
+
+const PROTECTION_WORDS = {
+    connected: "une connexion s'est ouverte",
+    connections_unreadable: "les connexions sont devenues illisibles",
+    unmeasured: "une mesure est devenue indisponible",
+    window: "une fenêtre s'est ouverte",
+    window_signal_lost: "le signal fenêtre est perdu",
+    service: "c'est un service"
+};
+
+function refusalText(res) {
+    if (res.error === "nouvelle_protection")
+        return (res.detail || []).map((p) => PROTECTION_WORDS[p] || p).join(", ")
+            + " depuis l'analyse";
+    let key = String(res.error).split(":")[0];
+    return REFUSALS[key] || ("refusé (" + res.error + ")");
+}
+
+// Cinnamon ferme le menu à l'activation d'un élément, sauf si on le lui
+// demande (comme le fait PopupSwitchMenuItem). Le menu reste ouvert après une
+// action : on voit le résultat, et on enchaîne.
+function keepOpen(item) {
+    item.activate = function (event) {
+        PopupMenu.PopupBaseMenuItem.prototype.activate.call(this, event, true);
+    };
+    return item;
+}
+
+function iconButton(iconName, label, onClick) {
+    let btn = new St.Button({
+        child: new St.Icon({ icon_name: iconName, icon_type: St.IconType.SYMBOLIC, icon_size: 16 }),
+        style: "padding: 4px;", can_focus: true, accessible_name: label
+    });
+    new Tooltips.Tooltip(btn, label);
+    btn.connect("clicked", () => { onClick(); return Clutter.EVENT_STOP; });
+    return btn;
+}
+
 class GhostProcessesApplet extends Applet.TextIconApplet {
     constructor(metadata, orientation, panelHeight, instanceId) {
         super(orientation, panelHeight, instanceId);
@@ -68,14 +255,21 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this.metadata = metadata;
         this._timerId = 0;
         this._scanning = false;
+        this._scanAgain = false;    // analyses demandées pendant une analyse : regroupées
         this._scanSeq = 0;          // séquencement : un résultat obsolète ne doit
         this._appliedSeq = -1;      // jamais remplacer un résultat plus récent
         this._destroyed = false;
-        this._last = null;
-        this._cancellable = null;
+        this._last = null;          // dernière analyse reçue
+        this._shown = null;         // analyse affichée dans le menu : la référence des arrêts
         // Jetons des processus qui ont résisté à l'arrêt propre. Le jeton contient
         // create_time : un PID repris par un autre programme ne correspond plus.
         this._resisted = new Set();
+        this._pending = new Set();  // lignes dont l'arrêt est en cours
+        this._armed = null;         // ligne non confirmée en attente du second clic
+        this._expanded = new Set(); // groupes dépliés (gardés d'une analyse à l'autre)
+        this._selecting = false;
+        this._selected = new Map(); // clé → état de la ligne quand elle a été cochée
+        this._focusAfter = null;
 
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         ["show-label", "warn-mb", "refresh-seconds", "hog-mb",
@@ -96,6 +290,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         // doit être juste, plutôt que de scanner en permanence.
         this.menu.connect("open-state-changed", (menu, open) => {
             if (open) this._onMenuOpened();
+            else this._onMenuClosed();
         });
 
         this._buildMenu();
@@ -116,18 +311,21 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this.menu.addMenuItem(this._forceSection);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this._sections = {};
-        SECTIONS.forEach((def) => {
+        this._groups = {};
+        GROUPS.forEach((def) => {
             let sub = new PopupMenu.PopupSubMenuMenuItem(def.title);
             sub.actor.hide();
             this.menu.addMenuItem(sub);
-            this._sections[def.key] = sub;
+            this._groups[def.key] = sub;
         });
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        let refresh = new PopupMenu.PopupIconMenuItem(
-            "Actualiser", "view-refresh", St.IconType.SYMBOLIC);
+        this._selectSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._selectSection);
+
+        let refresh = keepOpen(new PopupMenu.PopupIconMenuItem(
+            "Actualiser", "view-refresh", St.IconType.SYMBOLIC));
         refresh.connect("activate", () => this._scan(true));
         this.menu.addMenuItem(refresh);
 
@@ -138,92 +336,137 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 "xdg-open " + GLib.get_home_dir() + "/.config/ghost-processes");
         });
         this.menu.addMenuItem(ignoredItem);
+
+        this._renderSelectBar();
     }
 
-    _renderRow(row, sectionKey) {
+    _renderRow(row, depth, unitIsGroup) {
+        let key = rowKey(row);
         let item = new PopupMenu.PopupBaseMenuItem({ activate: false });
 
-        let box = new St.BoxLayout({ vertical: true, style: "padding: 2px 0;" });
+        let stoppable = !unitIsGroup && isStoppable(row);
+        let selectable = stoppable && this._selecting;
+
+        // Mode sélection : une case à gauche. Les services n'en ont jamais (pas
+        // arrêtables), les membres d'un groupe d'application non plus : leur
+        // unité d'arrêt est le groupe.
+        if (selectable) {
+            let cb = new CheckBox.CheckButton(this._selected.has(key));
+            cb.actor.accessible_name = "Sélectionner " + row.display_name;
+            cb.actor.connect("clicked", () => {
+                if (cb.actor.checked) this._selected.set(key, this._stateOf(row));
+                else this._selected.delete(key);
+                this._renderSelectBar();
+            });
+            item.addActor(cb.actor, { expand: false });
+        }
+
+        // Le trait est dans une boîte horizontale, qui l'étire sur la hauteur de
+        // la ligne : posé seul dans l'élément de menu, il serait centré à sa
+        // hauteur naturelle, nulle.
+        let outer = new St.BoxLayout({ style: depth ? "padding-left: 18px;" : "" });
+        outer.add(new St.Bin({
+            style: "width: 3px; margin-right: 6px; border-radius: 2px;"
+                + (row.confirmed ? " background-color: " + ACCENT + ";" : "")
+        }), { y_fill: true });
+
+        // La bulle de détail est sur le texte seul, pas sur toute la ligne : les
+        // boutons ont la leur, et les deux ne doivent pas s'afficher ensemble.
+        let box = new St.BoxLayout({ vertical: true, reactive: true, style: "padding: 2px 0;" });
+        new Tooltips.Tooltip(box, detailText(row));
 
         let titleBox = new St.BoxLayout();
-        let label = new St.Label({
+        if (row.kind === "process_group") {
+            let open = this._expanded.has(row.group_key);
+            let label = (open ? "Masquer" : "Afficher") + " les " + row.members.length
+                + " membres de " + row.display_name;
+            let exp = iconButton(open ? "pan-down" : "pan-end", label, () => {
+                if (open) this._expanded.delete(row.group_key);
+                else this._expanded.add(row.group_key);
+                this._focusAfter = "exp:" + row.group_key;
+                this._renderRows(this._shown);
+            });
+            exp.style = "padding: 0 4px 0 0;";
+            exp._focusKey = "exp:" + row.group_key;
+            titleBox.add(exp);
+            this._focusCandidates.push(exp);
+        }
+        titleBox.add(new St.Label({
             text: row.display_name,
             style: row.confirmed ? "font-weight: bold;" : ""
-        });
-        titleBox.add(label);
-
-        let cost = new St.Label({
-            // Mémoire estimée (sessions d'agents) : marquée comme telle.
-            text: "   " + (row.estimated ? "≈ " : "") + formatSize(row.cost),
-            style: row.confirmed
-                ? "color: #e07a5f; font-weight: bold;"
-                : "color: #999;"
-        });
-        titleBox.add(cost);
+        }));
+        titleBox.add(new St.Label({
+            text: "   " + formatCost(row),
+            style: row.confirmed ? "font-weight: bold;" : "",
+            opacity: row.confirmed ? 255 : SECONDARY
+        }));
         box.add(titleBox);
 
-        // Une ligne de contexte : le port et le projet sont ce qui permet de
-        // reconnaître le processus, pas son nom (« MainThread »).
-        let bits = [];
-        if (row.ports && row.ports.length)
-            bits.push("port " + row.ports.map((p) => p.port).join(", "));
-        // Un projet compose porte déjà son nom en titre : inutile de le répéter.
-        if (row.project_name && row.project_name !== row.display_name)
-            bits.push(row.project_name);
-        if (row.kind === "process") bits.push("PID " + row.pid);
-        else if (row.kind === "process_group") bits.push(row.reasons[0]);
-        else if (row.members.length > 1) bits.push(row.members.length + " conteneurs");
-        else bits.push("conteneur " + row.short_id);
-        bits.push(formatAge(row.age));
-        if (row.swap > 0) bits.push("swap " + formatSize(row.swap));
-
+        let pending = this._pending.has(key);
         box.add(new St.Label({
-            text: bits.join("  ·  "),
-            style: "font-size: 0.8em; color: #999;"
+            text: pending ? "arrêt en cours…" : contextLine(row),
+            style: "font-size: 0.85em;" + (pending ? " font-style: italic;" : ""),
+            opacity: SECONDARY
         }));
 
-        box.add(new St.Label({
-            text: row.reasons.join(" · "),
-            style: "font-size: 0.75em; color: #777; font-style: italic;"
-        }));
+        // Les raisons du moteur, sans ce que le titre et la ligne de contexte
+        // disent déjà (origine, âge, ports, projet, nom de session).
+        let reasons = (row.kind === "process_group" ? row.reasons.slice(1) : row.reasons)
+            .filter((r) => r !== row.origin_reason
+                && !/^(actif depuis|démarré il y a|écoute|publie le port|projet|session) /.test(r));
+        if (reasons.length) {
+            box.add(new St.Label({
+                text: reasons.join(" · "),
+                style: "font-size: 0.8em; font-style: italic;",
+                opacity: SECONDARY
+            }));
+        }
 
-        item.addActor(box, { expand: true });
+        outer.add(box, { expand: true });
+        item.addActor(outer, { expand: true });
 
-        // Sans jeton (identité non établie), rien à arrêter : pas de bouton.
-        // Le moteur décide : pas de bouton pour un service (D1).
-        let stoppable;
-        if (row.kind === "container") stoppable = row.members.every((m) => m.kill_token);
-        // Groupe de processus : l'arrêt collectif passe par --batch, qui revalide
-        // chaque membre ; tant qu'il n'existe pas, pas de bouton.
-        else if (row.kind === "process_group") stoppable = false;
-        else stoppable = !!row.kill_token && row.stoppable !== false;
-        let killBtn = new St.Button({
-            visible: stoppable,
-            child: new St.Icon({
-                icon_name: row.kind === "container" ? "media-playback-stop" : "window-close",
-                icon_type: St.IconType.SYMBOLIC, icon_size: 16
-            }),
-            style: "padding: 4px;"
-        });
-        killBtn.connect("clicked", () => {
-            this.menu.close();
-            this._kill(row, false);
-            return Clutter.EVENT_STOP;
-        });
-        item.addActor(killBtn, { expand: false });
+        if (pending || this._selecting) return item;
 
-        let ignoreBtn = new St.Button({
-            child: new St.Icon({
-                icon_name: "list-remove", icon_type: St.IconType.SYMBOLIC, icon_size: 16
-            }),
-            style: "padding: 4px;"
-        });
-        ignoreBtn.connect("clicked", () => {
-            this.menu.close();
-            this._ignore(row);
-            return Clutter.EVENT_STOP;
-        });
-        item.addActor(ignoreBtn, { expand: false });
+        if (stoppable) {
+            let armed = this._armed === key;
+            let label = stopLabel(row);
+            let stop;
+            if (armed) {
+                // Second temps pour ce qui n'est pas confirmé : le bouton se
+                // nomme, il faut cliquer encore.
+                stop = new St.Button({
+                    label: "Arrêter ?", can_focus: true,
+                    style: "padding: 2px 8px; font-weight: bold; border-radius: 4px;"
+                        + " border: 1px solid " + ACCENT + ";",
+                    accessible_name: label + " : cliquer encore pour confirmer"
+                });
+                new Tooltips.Tooltip(stop, "Pas confirmé comme fantôme. Cliquer encore pour "
+                    + label.charAt(0).toLowerCase() + label.slice(1) + ".");
+                stop.connect("clicked", () => {
+                    this._armed = null;
+                    this._stop([row], false);
+                    return Clutter.EVENT_STOP;
+                });
+                this._focusCandidates.push(stop);
+                stop._focusKey = "arm:" + key;
+            } else {
+                stop = iconButton("media-playback-stop", label, () => {
+                    if (row.confirmed) {
+                        this._stop([row], false);
+                    } else {
+                        this._armed = key;
+                        this._focusAfter = "arm:" + key;
+                        this._renderRows(this._shown);
+                    }
+                });
+            }
+            item.addActor(stop, { expand: false });
+        }
+
+        if (row.ignore_signature) {
+            item.addActor(iconButton("list-remove", "Ne plus signaler " + row.display_name,
+                () => this._ignore(row)), { expand: false });
+        }
 
         return item;
     }
@@ -262,10 +505,13 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         tip += "\nAnalyse en " + data.duration_ms + " ms";
         this.set_applet_tooltip(tip);
 
-        this._summary.label.text = count === 0
+        let summary = count === 0
             ? "Rien à récupérer pour le moment"
             : formatSize(total) + " récupérables sur " + count
               + " fantôme" + (count > 1 ? "s" : "");
+        if (data.generated_at) summary += "  ·  analyse de " + formatClock(new Date(data.generated_at * 1000));
+        if (!data.window_signal_ok) summary += "  —  signal fenêtre indisponible : aucun processus confirmé";
+        this._summary.label.text = summary;
 
         // Le contenu du menu n'est reconstruit que s'il est visible : inutile de
         // fabriquer une douzaine d'acteurs Clutter toutes les 60 s pour personne.
@@ -279,41 +525,180 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this._forceSection.removeAll();
         processRows(data).forEach((row) => {
             if (!this._resisted.has(row.kill_token)) return;
-            let item = new PopupMenu.PopupIconMenuItem(
+            let item = keepOpen(new PopupMenu.PopupIconMenuItem(
                 "Forcer l'arrêt : " + row.display_name + ", PID " + row.pid,
-                "process-stop", St.IconType.SYMBOLIC);
-            item.label.style = "color: #e07a5f; font-weight: bold;";
-            item.connect("activate", () => this._kill(row, true));
+                "process-stop", St.IconType.SYMBOLIC));
+            item.label.style = "font-weight: bold;";
+            item.connect("activate", () => this._forceKill(row));
             this._forceSection.addMenuItem(item);
         });
     }
 
+    // L'état qui, s'il change, fait retirer une ligne de la sélection : on ne
+    // garde pas cochée une ligne qui a perdu sa confirmation ou gagné une
+    // protection depuis qu'on l'a cochée. Il faut la recocher en la voyant.
+    _stateOf(row) {
+        let members = row.kind === "process" ? [row] : row.members;
+        let prot = [];
+        members.forEach((m) => (m.protections || []).forEach((p) => {
+            if (prot.indexOf(p) < 0) prot.push(p);
+        }));
+        return { confirmed: !!row.confirmed, protections: prot };
+    }
+
+    _visibleRows(data) {
+        let out = [];
+        SECTIONS.forEach((section) => {
+            (data.sections[section] || []).forEach((row) => out.push({ row: row, section: section }));
+        });
+        return out;
+    }
+
+    // Tout ce qui peut être coché : les lignes, et les membres d'un groupe par
+    // nom (sessions), qui s'arrêtent chacun seul. Pas ceux d'un groupe
+    // d'application, dont l'unité d'arrêt est le groupe.
+    _unitRows(data) {
+        let out = [];
+        this._visibleRows(data).forEach(({ row }) => {
+            out.push(row);
+            if (row.kind === "process_group" && row.stoppable !== true) out.push(...row.members);
+        });
+        return out;
+    }
+
+    _pruneSelection(data) {
+        let current = new Map();
+        this._unitRows(data).forEach((row) => current.set(rowKey(row), row));
+        this._selected.forEach((before, key) => {
+            let row = current.get(key);
+            if (!row || !isStoppable(row)) { this._selected.delete(key); return; }
+            let now = this._stateOf(row);
+            if ((before.confirmed && !now.confirmed)
+                || now.protections.some((p) => before.protections.indexOf(p) < 0))
+                this._selected.delete(key);
+        });
+    }
+
     _renderRows(data) {
+        if (!data) return;
+        this._shown = data;
+        this._focusCandidates = [];
         this._renderForce(data);
-        SECTIONS.forEach((def) => {
-            let sub = this._sections[def.key];
+        if (this._selecting) this._pruneSelection(data);
+
+        let buckets = { confirmed: [], watch: [], apps: [] };
+        this._visibleRows(data).forEach((entry) => {
+            buckets[groupOf(entry.row, entry.section)].push(entry.row);
+        });
+
+        GROUPS.forEach((def) => {
+            let sub = this._groups[def.key];
             sub.menu.removeAll();
-            let rows = data.sections[def.key] || [];
+            let rows = buckets[def.key];
             if (!rows.length) {
                 sub.actor.hide();
                 return;
             }
             sub.actor.show();
             sub.label.text = def.title + "  (" + rows.length + ")";
-            rows.forEach((row) => sub.menu.addMenuItem(this._renderRow(row, def.key)));
+            rows.forEach((row) => {
+                sub.menu.addMenuItem(this._renderRow(row, 0, false));
+                if (row.kind === "process_group" && this._expanded.has(row.group_key)) {
+                    // Groupe d'application : l'unité d'arrêt est le groupe, ses
+                    // membres sont montrés sans bouton. Groupe par nom (sessions) :
+                    // affichage seulement, chaque membre s'arrête seul (D2).
+                    let unit = row.stoppable === true;
+                    row.members.forEach((m) => sub.menu.addMenuItem(this._renderRow(m, 1, unit)));
+                }
+            });
         });
 
-        if (!data.window_signal_ok) {
-            this._summary.label.text +=
-                "  — signal fenêtre indisponible : aucun processus confirmé";
+        this._renderSelectBar();
+
+        // Le focus clavier suit l'élément sur lequel on vient d'agir : le menu
+        // est reconstruit, l'ancien bouton n'existe plus.
+        if (this._focusAfter) {
+            let target = this._focusCandidates.find((a) => a._focusKey === this._focusAfter);
+            this._focusAfter = null;
+            if (target) target.grab_key_focus();
         }
+    }
+
+    _selectedRows() {
+        if (!this._shown) return [];
+        return this._unitRows(this._shown).filter((row) => this._selected.has(rowKey(row)));
+    }
+
+    _renderSelectBar() {
+        this._selectSection.removeAll();
+        if (!this._selecting) {
+            let enter = keepOpen(new PopupMenu.PopupIconMenuItem(
+                "Sélectionner plusieurs…", "object-select", St.IconType.SYMBOLIC));
+            enter.connect("activate", () => this._enterSelection());
+            this._selectSection.addMenuItem(enter);
+            return;
+        }
+        let rows = this._selectedRows();
+        let bytes = 0, estimated = false;
+        rows.forEach((row) => { bytes += row.cost; estimated = estimated || row.estimated; });
+        let label = rows.length
+            ? "Arrêter la sélection (" + rows.length + " · " + (estimated ? "≈ " : "")
+              + formatSize(bytes) + ")"
+            : "Arrêter la sélection (rien de coché)";
+        let go = keepOpen(new PopupMenu.PopupIconMenuItem(
+            label, "media-playback-stop", St.IconType.SYMBOLIC));
+        if (rows.length) {
+            go.label.style = "font-weight: bold;";
+            go.connect("activate", () => this._stop(this._selectedRows(), true));
+        } else {
+            go.setSensitive(false);
+        }
+        this._selectSection.addMenuItem(go);
+
+        let cancel = keepOpen(new PopupMenu.PopupIconMenuItem(
+            "Annuler", "window-close", St.IconType.SYMBOLIC));
+        cancel.connect("activate", () => this._leaveSelection());
+        this._selectSection.addMenuItem(cancel);
+    }
+
+    // Entrer dans le mode est le premier temps, « Arrêter la sélection » le
+    // second (D3). Les confirmés sont précochés ; le reste se coche à la main.
+    _enterSelection() {
+        this._selecting = true;
+        this._armed = null;
+        this._selected.clear();
+        if (this._shown) {
+            this._unitRows(this._shown).forEach((row) => {
+                if (row.confirmed && isStoppable(row))
+                    this._selected.set(rowKey(row), this._stateOf(row));
+            });
+        }
+        this._renderRows(this._shown);
+    }
+
+    _leaveSelection() {
+        this._selecting = false;
+        this._selected.clear();
+        this._renderRows(this._shown);
     }
 
     _onMenuOpened() {
         // Afficher immédiatement le dernier résultat connu, puis rafraîchir :
         // le menu ne doit jamais s'ouvrir sur du vide.
         if (this._last) this._renderRows(this._last);
+        // Les confirmés sont ce qu'on vient voir : leur sous-menu s'ouvre seul.
+        let confirmed = this._groups.confirmed;
+        if (confirmed.actor.visible && !confirmed.menu.isOpen) confirmed.menu.open(false);
         this._scan();
+    }
+
+    _onMenuClosed() {
+        this._armed = null;
+        if (this._selecting) {
+            this._selecting = false;
+            this._selected.clear();
+            this._renderSelectBar();
+        }
     }
 
     // ---------------------------------------------------------------- scan
@@ -377,149 +762,181 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     }
 
     _scan(force) {
-        // Pas de scans concurrents : ils se marcheraient dessus et coûteraient
-        // pour rien.
-        if (this._scanning && !force) return;
+        // Une seule analyse à la fois. Une analyse demandée pendant qu'une autre
+        // est en cours (après un arrêt, un clic sur « Actualiser ») est gardée et
+        // lancée à la fin de celle-ci : elles ne se marchent pas dessus.
+        if (this._scanning) {
+            if (force) this._scanAgain = true;
+            return;
+        }
         this._scanning = true;
 
         let seq = ++this._scanSeq;
         this._runHelper(this._helperArgs(null), (data, err) => {
             this._scanning = false;
-            if (err || !data) {
-                global.logError("[" + UUID + "] analyse échouée : " + err);
-                this.set_applet_tooltip("Analyse impossible — voir les journaux");
-                this._setIcon("error");
-                return;
+            // La séquence d'abord : un résultat obsolète, même en erreur, ne
+            // doit rien afficher par-dessus un plus récent.
+            if (seq >= this._appliedSeq) this._applyScan(seq, data, err);
+            if (this._scanAgain && !this._destroyed) {
+                this._scanAgain = false;
+                this._scan();
             }
-            if (data.ok === false) {
-                this.set_applet_label("");
-                this._setIcon("error");
-                this.set_applet_tooltip(data.message || "Erreur du helper");
-                this._summary.label.text = data.message || "Erreur du helper";
-                return;
-            }
-            // Un résultat plus ancien ne doit jamais écraser un plus récent.
-            if (seq < this._appliedSeq) return;
-            this._appliedSeq = seq;
-            this._last = data;
-            this._render(data);
         });
+    }
+
+    _applyScan(seq, data, err) {
+        if (err || !data) {
+            global.logError("[" + UUID + "] analyse échouée : " + err);
+            this.set_applet_tooltip("Analyse impossible — voir les journaux");
+            this._setIcon("error");
+            return;
+        }
+        if (data.ok === false) {
+            this.set_applet_label("");
+            this._setIcon("error");
+            this.set_applet_tooltip(data.message || "Erreur du helper");
+            this._summary.label.text = data.message || "Erreur du helper";
+            return;
+        }
+        this._appliedSeq = seq;
+        this._last = data;
+        this._render(data);
     }
 
     // ---------------------------------------------------------------- actions
 
-    _kill(row, force) {
-        // Un conteneur ne s'arrête pas par un signal : `docker stop` laisse
-        // l'image et les volumes en place, l'arrêt est réversible.
-        if (row.kind === "container") {
-            this._stopContainer(row);
-            return;
+    // Toute demande d'arrêt du menu, d'une ligne ou d'une sélection, passe par
+    // --batch : le moteur refait une analyse et refuse ce qui a changé depuis
+    // ce qui était affiché. Le menu reste ouvert, la ligne passe « arrêt en cours ».
+    _stop(rows, fromSelection) {
+        rows = rows.filter((row) => !this._pending.has(rowKey(row)));
+        if (!rows.length) return;
+        let keys = rows.map(rowKey);
+        keys.forEach((k) => this._pending.add(k));
+        if (fromSelection) {
+            this._selecting = false;
+            this._selected.clear();
         }
+        if (this.menu.isOpen) this._renderRows(this._shown);
+
+        let spec = JSON.stringify({ targets: rows.map(targetOf) });
+        let args = this._helperArgs(["--batch", spec, "--wait", String(this.term_wait)]);
+        this._runHelper(args, (res, err) => {
+            keys.forEach((k) => this._pending.delete(k));
+            if (err || !res || !res.ok || !res.results || res.results.length !== rows.length) {
+                Main.notifyError("Processus fantômes", rows.length > 1
+                    ? "Impossible d'arrêter la sélection."
+                    : "Impossible d'arrêter " + rows[0].display_name + ".");
+                if (err) global.logError("[" + UUID + "] arrêt : " + err);
+                this._scan(true);
+                return;
+            }
+            this._report(rows, res.results);
+            this._scan(true);
+        });
+    }
+
+    _memberName(row, failure) {
+        if (failure.container) {
+            let m = row.members.find((x) => x.id === failure.container);
+            return m ? (m.service || m.name) : String(failure.container).slice(0, 12);
+        }
+        let members = row.kind === "process" ? [row] : row.members;
+        let m = members.find((x) => x.pid === failure.pid);
+        return (m ? m.display_name : "PID") + " (PID " + failure.pid + ")";
+    }
+
+    _report(rows, results) {
+        let lines = [], freed = 0, stopped = 0, problems = 0, resisted = false;
+        rows.forEach((row, i) => {
+            let res = results[i];
+            let name = row.display_name;
+            if (!res.ok) {
+                problems++;
+                lines.push(name + " : arrêt refusé, " + refusalText(res) + ". Rien n'a été arrêté.");
+                return;
+            }
+            (res.still_alive || []).forEach((s) => this._resisted.add(s.token));
+            let members = row.kind === "process" ? [row] : row.members;
+            let done = res.stopped || [];
+            let doneBytes = members
+                .filter((m) => done.indexOf(row.kind === "container" ? m.id : m.pid) >= 0)
+                .reduce((sum, m) => sum + m.cost, 0);
+            if (!row.estimated) freed += doneBytes;
+            let freedText = row.estimated || !doneBytes ? "" : " — " + formatSize(doneBytes) + " libérés";
+
+            if (res.result === "stopped") {
+                stopped++;
+                if (row.kind === "container")
+                    lines.push(name + " arrêté" + (members.length > 1 ? " (" + members.length
+                        + " conteneurs)" : "") + freedText + ". Il peut être relancé.");
+                else lines.push(name + " arrêté" + (members.length > 1 ? " (" + members.length
+                        + " processus)" : "") + freedText + ".");
+            } else if (res.result === "already_gone") {
+                lines.push(name + " était déjà arrêté.");
+            } else if (res.result === "still_alive") {
+                resisted = true;
+                lines.push(name + " résiste à l'arrêt propre. « Forcer l'arrêt » est proposé "
+                    + "en haut du menu.");
+            } else {
+                problems++;
+                if (done.length) stopped++;
+                let failed = (res.failed || []).map((f) => this._memberName(row, f));
+                let alive = (res.still_alive || []).map((s) => this._memberName(row, s));
+                let text = name + " : " + done.length + " sur " + members.length + " arrêtés" + freedText;
+                if (failed.length) text += ". Échec pour : " + failed.join(", ");
+                if (alive.length) {
+                    resisted = true;
+                    text += ". Résiste : " + alive.join(", ") + " (« Forcer l'arrêt » en haut du menu)";
+                }
+                lines.push(text + ".");
+            }
+        });
+
+        let body = lines.join("\n");
+        if (rows.length > 1) {
+            let head = stopped + " sur " + rows.length + " arrêtés";
+            if (freed) head += " — " + formatSize(freed) + " libérés";
+            body = head + ".\n" + body;
+        }
+        if (problems) Main.notifyError("Processus fantômes", body);
+        else Main.notify("Processus fantômes", body);
+    }
+
+    _forceKill(row) {
+        // L'arrêt forcé suit un arrêt propre déjà autorisé : il ne repasse pas
+        // par une nouvelle analyse (le processus a pu fermer son port sans
+        // sortir), mais le jeton est revalidé avant SIGKILL.
         let args = this._helperArgs([
             "--kill", String(row.pid),
             "--token", row.kill_token,
-            "--wait", String(this.term_wait)
+            "--wait", String(this.term_wait),
+            "--force"
         ]);
-        if (force) args.push("--force");
-
         this._runHelper(args, (res, err) => {
             if (err || !res) {
                 Main.notifyError("Processus fantômes",
-                    "Impossible d'arrêter " + row.display_name);
+                    "Impossible d'arrêter " + row.display_name + ".");
                 return;
             }
             if (!res.ok) {
-                this._notifyKillRefused(row, res.error);
+                Main.notifyError("Processus fantômes", row.display_name + " : arrêt refusé, "
+                    + refusalText(res) + ".");
+                this._scan(true);
                 return;
             }
-            if (res.result === "still_alive" && force) {
+            if (res.result === "still_alive") {
                 Main.notifyError("Processus fantômes",
                     row.display_name + " (PID " + row.pid + ") est toujours là après "
                     + "l'arrêt forcé. Actualisez dans un moment pour voir s'il a disparu.");
                 this._scan(true);
                 return;
             }
-            if (res.result === "still_alive") {
-                // Le SIGKILL revalide le token à son tour : entre les deux, le
-                // PID a pu être recyclé.
-                this._resisted.add(row.kill_token);
-                Main.notify("Processus fantômes",
-                    row.display_name + " (PID " + row.pid + ") résiste à l'arrêt propre. "
-                    + "« Forcer l'arrêt » est proposé en haut du menu.");
-                this._scan(true);
-                return;
-            }
             this._resisted.delete(row.kill_token);
-            // Une mémoire estimée n'est jamais annoncée comme libérée.
             Main.notify("Processus fantômes", row.display_name + " arrêté"
                 + (row.estimated ? "." : " — " + formatSize(row.cost) + " libérés."));
             this._scan(true);
         });
-    }
-
-    _stopContainer(row) {
-        // Tout le projet compose d'un coup : un jeton par conteneur, et le moteur
-        // les revalide tous avant le premier arrêt.
-        let extra = ["--wait", String(this.term_wait)];
-        row.members.forEach((m) => {
-            extra.push("--stop-container", m.id, "--token", m.kill_token);
-        });
-        let group = row.members.length > 1;
-        let what = (group ? "projet " : "conteneur ") + row.display_name;
-
-        this._runHelper(this._helperArgs(extra), (res, err) => {
-            if (err || !res) {
-                Main.notifyError("Processus fantômes", "Impossible d'arrêter le " + what);
-                return;
-            }
-            if (!res.ok) {
-                this._notifyKillRefused(row, res.error);
-                return;
-            }
-            if (res.result === "already_gone") {
-                Main.notify("Processus fantômes", "Le " + what + " était déjà arrêté.");
-            } else if (res.result === "partial") {
-                let names = res.failed.map((f) => {
-                    let m = row.members.find((x) => x.id === f.container);
-                    return m ? (m.service || m.name) : f.container.slice(0, 12);
-                });
-                Main.notifyError("Processus fantômes",
-                    "Le " + what + " : " + res.stopped.length + " sur "
-                    + row.members.length + " conteneurs arrêtés. Échec pour : "
-                    + names.join(", ") + ".");
-            } else {
-                Main.notify("Processus fantômes",
-                    "Le " + what + " est arrêté" + (group ? " (" + row.members.length
-                    + " conteneurs)" : "") + " — " + formatSize(row.cost)
-                    + " libérés. Il peut être relancé.");
-            }
-            this._scan(true);
-        });
-    }
-
-    _notifyKillRefused(row, error) {
-        let messages = {
-            token_mismatch: "Le processus a changé depuis l'analyse : arrêt refusé "
-                + "par sécurité. Actualisez puis réessayez.",
-            process_gone: "Le processus n'existe plus.",
-            blacklisted: "Ce processus est protégé et ne peut pas être arrêté.",
-            service: "Ce processus appartient à un service : il ne s'arrête pas "
-                + "depuis l'applet.",
-            uid_mismatch: "Ce processus ne vous appartient pas.",
-            access_denied: "Permission refusée.",
-            docker_unreachable: "Docker ne répond plus.",
-            inspect_illisible: "Réponse de Docker illisible."
-        };
-        if (row.kind === "container") {
-            messages.token_mismatch = (row.members.length > 1
-                ? "Un conteneur du projet a changé depuis l'analyse : rien n'a été arrêté. "
-                : "Le conteneur a changé depuis l'analyse : arrêt refusé par sécurité. ")
-                + "Actualisez puis réessayez.";
-        }
-        let key = String(error).split(":")[0];
-        Main.notifyError("Processus fantômes",
-            messages[key] || ("Arrêt refusé (" + error + ")"));
-        this._scan(true);
     }
 
     _ignore(row) {
