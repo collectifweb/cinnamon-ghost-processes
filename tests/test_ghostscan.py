@@ -257,13 +257,45 @@ class TestDevCommand(unittest.TestCase):
              "--name", "Projet : tâche", "--session-id", "6f0d9e69", consigne]))
         self.assertFalse(gs.is_dev_command(["vim", "notes.md"]))
 
-    def test_sous_commande_seulement_juste_apres_le_programme(self):
-        self.assertTrue(gs.is_dev_command(["hugo", "serve"]))
+    def test_sous_commande_seulement_apres_un_lanceur(self):
+        for argv in (["hugo", "serve"], ["hugo", "server"],
+                     ["python3", "manage.py", "runserver"], ["php", "artisan", "serve"],
+                     ["/home/u/.bun/bin/bun", "dev"], ["deno", "task", "dev"]):
+            self.assertTrue(gs.is_dev_command(argv), argv)
+        for argv in (["outil", "dev"], ["outil", "start"], ["outil", "/tmp/serve"],
+                     ["hugo", "/tmp/serve"], ["bun", "run", "build"]):
+            self.assertFalse(gs.is_dev_command(argv), argv)
         self.assertTrue(gs.is_dev_command(["python3", "manage.py", "runserver"]))
         self.assertFalse(gs.is_dev_command(["outil", "--name", "dev"]),
                          "« dev » est la valeur d'une option, pas une sous-commande")
         self.assertFalse(gs.is_dev_command(
             ["/usr/bin/python3", "-I", "serveur.py", "--port", "8737"]))
+
+    def test_options_d_interpreteur(self):
+        """Le premier argument sans tiret n'est pas toujours le script."""
+        idx = gs._program_index
+        self.assertIsNone(idx(["python3", "-c", "import vite"], "/usr/bin/python3.12"))
+        self.assertIsNone(idx(["python3", "-c", "pass"], ""))
+        self.assertIsNone(idx(["node", "-e", "require('vite')"], ""))
+        self.assertIsNone(idx(["node", "--eval=1"], ""))
+        self.assertIsNone(idx(["php", "-r", "echo 1;"], ""))
+        self.assertIsNone(idx(["php", "-S", "127.0.0.1:8080", "-t", "public"], ""))
+        self.assertEqual(idx(["node", "-r", "dotenv/config", "server.js"], ""), 3)
+        self.assertEqual(idx(["python3", "-W", "ignore", "manage.py", "runserver"], ""), 3)
+        self.assertEqual(idx(["python3", "-m", "uvicorn", "app:app"], ""), 2)
+        self.assertEqual(idx(["ruby", "-r", "json", "app.rb"], ""), 3)
+        self.assertTrue(gs.is_dev_command(["python3", "-W", "ignore", "manage.py", "runserver"]))
+        self.assertFalse(gs.is_dev_command(["python3", "-c", "vite"]))
+
+    def test_titre_sans_mot_libre_ni_url(self):
+        def title(argv, exe="/usr/bin/python3.12", name="python3"):
+            return gs.display_name(make(name, exe=exe, cwd=None, argv=argv))
+        self.assertEqual(title(["python3", "/opt/outils/serveur.py"]), "serveur.py (python)")
+        self.assertEqual(title(["python3", "-m", "http.server"]), "http.server (python)")
+        self.assertEqual(title(["python3", "-c", "print('jeton-secret')"]), "python3")
+        self.assertEqual(title(["python3", "https://h/x?cle=secret"]), "python3")
+        self.assertEqual(title(["bash", "-c", "curl -H 'Authorization: x'"],
+                               "/bin/bash", "bash"), "bash")
 
     def test_chemin_cite_dans_une_consigne_ne_fait_pas_un_runtime_de_dev(self):
         consigne = "Relis /home/u/projet/node_modules/vite/dist et le .venv/ du projet"

@@ -169,7 +169,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-73 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+75 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul

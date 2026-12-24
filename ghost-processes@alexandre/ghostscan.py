@@ -104,12 +104,25 @@ DEV_TOOLS = {
     "nodemon", "flask", "uvicorn", "gunicorn", "django", "django-admin", "rails",
     "tsx", "ts-node",
 }
-# Une sous-commande générique ne compte que juste après le programme (`hugo
-# serve`, `bun run dev`, `manage.py runserver`) : ailleurs, « dev » ou « start »
-# peut être la valeur d'une option ou un mot d'une consigne.
-DEV_SUBCOMMANDS = {"dev", "start", "serve", "watch", "preview", "runserver"}
+# Une sous-commande générique ne compte que juste après un lanceur qui en prend
+# (`hugo serve`, `manage.py runserver`, `bun run dev`), et telle quelle : après
+# un programme quelconque, « dev » ou « start » peut être du texte libre.
+DEV_SUBCOMMANDS = {"dev", "start", "serve", "server", "watch", "preview", "runserver"}
+DEV_LAUNCHERS = {"manage", "artisan", "hugo", "jekyll", "bun", "deno"}
+# Mots qui précèdent le nom du script à lancer : `bun run dev`, `deno task dev`.
+SCRIPT_RUNNERS = {"run", "task"}
 # Programmes dont le vrai programme est le premier argument (le script).
 INTERPRETERS = {"node", "python", "python3", "bun", "deno", "ruby", "php"}
+# Par interpréteur : options suivies de code (il n'y a alors pas de script) et
+# options suivies d'une valeur, qui n'est pas le script. `-r` veut dire « exécute
+# ce code » pour php, « charge ce module » pour node et ruby.
+INTERPRETER_OPTIONS = {
+    "python": ({"-c"}, {"-W", "-X"}),
+    "node": ({"-e", "--eval", "-p", "--print"},
+             {"-r", "--require", "--import", "--loader", "--experimental-loader"}),
+    "ruby": ({"-e"}, {"-r", "-I", "-C"}),
+    "php": ({"-r"}, {"-d", "-c", "-S", "-t"}),
+}
 
 # Arguments volatils retirés de la signature d'ignoré : sans cela, un port
 # aléatoire (OpenDesign tire 40421 puis 36333) rendrait la signature instable
@@ -470,14 +483,27 @@ def _base(path):
 
 def _program_index(argv, exe):
     """Position du vrai programme dans argv : 0, ou celle du script quand le
-    programme est un interpréteur. None pour un interpréteur sans script."""
+    programme est un interpréteur (le module après `python -m`). None pour un
+    interpréteur sans script, dont `python -c` et `node -e` qui reçoivent du code."""
     if not argv:
         return None
-    if _base(argv[0]) not in INTERPRETERS and _base(exe) not in INTERPRETERS:
+    interp = next((b for b in (_base(argv[0]), _base(exe)) if b in INTERPRETERS), None)
+    if interp is None:
         return 0
-    for i, arg in enumerate(argv[1:], start=1):
+    code_opts, value_opts = INTERPRETER_OPTIONS.get(interp, (set(), set()))
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "-m" and interp == "python":
+            return i + 1 if i + 1 < len(argv) else None
+        if arg.split("=", 1)[0] in code_opts:
+            return None
+        if arg in value_opts:
+            i += 2
+            continue
         if not arg.startswith("-"):
             return i
+        i += 1
     return None
 
 
@@ -515,8 +541,15 @@ def is_dev_command(argv, exe=""):
         return False
     if _base(argv[idx]) in DEV_TOOLS:
         return True
-    nxt = argv[idx + 1] if idx + 1 < len(argv) else ""
-    return " " not in nxt and _base(nxt) in DEV_SUBCOMMANDS
+    # bun et deno prennent une sous-commande à la place d'un script.
+    if _base(argv[0]) in ("bun", "deno"):
+        idx = 0
+    if _base(argv[idx]) not in DEV_LAUNCHERS:
+        return False
+    words = argv[idx + 1:idx + 3]
+    if words and words[0] in SCRIPT_RUNNERS:
+        words = words[1:]
+    return bool(words) and words[0] in DEV_SUBCOMMANDS
 
 
 def is_desktop_app(name, exe, desktop_bins):
@@ -612,11 +645,13 @@ def display_name(info):
     elif info["cwd"] and info["cwd"] != os.path.expanduser("~"):
         base = os.path.basename(info["cwd"])
     else:
-        for arg in info["argv"][1:]:
-            if not arg.startswith("-"):
-                base = os.path.basename(arg)
-                break
-        else:
+        # Seul le script d'un interpréteur sert de titre, et seulement s'il a
+        # l'allure d'un nom de fichier ou de module : jamais un mot libre, une
+        # URL ou une valeur d'option, qui peuvent porter une donnée privée.
+        idx = _program_index(info["argv"], info["exe"])
+        arg = info["argv"][idx] if idx else ""
+        base = os.path.basename(arg)
+        if "://" in arg or not re.fullmatch(r"\w[\w.+-]*", base):
             return name
     interp = os.path.basename(info["exe"] or "")
     interp = re.sub(r"[\d.]+$", "", interp)
