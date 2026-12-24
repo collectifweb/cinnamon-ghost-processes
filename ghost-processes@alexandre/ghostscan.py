@@ -679,6 +679,36 @@ def display_name(info):
 # Liste d'ignorés
 # --------------------------------------------------------------------------
 
+def command_summary(argv, exe=""):
+    """Résumé de la commande, construit avec ce qui est reconnu : le programme,
+    le script d'un interpréteur, le module après -m, une sous-commande connue.
+    Rien d'autre : un argument inconnu peut porter un secret, une URL une clé,
+    une consigne d'agent toute une conversation. On ne masque pas l'inconnu,
+    on ne le reprend pas."""
+    safe = re.compile(r"\w[\w.+-]*")
+    prog = os.path.basename(argv[0]) if argv else os.path.basename(exe or "")
+    if not safe.fullmatch(prog or ""):
+        return "?"
+    idx = _program_index(argv, exe)
+    if not idx:                       # programme seul, ou interpréteur sans script
+        idx = 0
+    parts = [prog]
+    if idx:
+        script = os.path.basename(argv[idx])
+        if "://" in argv[idx] or not safe.fullmatch(script):
+            return prog
+        if argv[idx - 1] == "-m":
+            parts.append("-m")
+        parts.append(script)
+    rest = argv[idx + 1:idx + 3]
+    if rest and rest[0] in SCRIPT_RUNNERS:
+        parts.append(rest[0])
+        rest = rest[1:]
+    if rest and rest[0] in DEV_SUBCOMMANDS:
+        parts.append(rest[0])
+    return " ".join(parts)
+
+
 def load_ignored():
     try:
         with open(IGNORED_PATH, "r") as fh:
@@ -974,7 +1004,10 @@ def scan(cfg):
         # Origine lue pour les seuls retenus (0,3 ms pour une vingtaine).
         # Service : cgroup d'un service voulu, ou MainPID connu de systemctl,
         # qui ne donne pas toujours le nom de l'unité.
-        info["origin"], info["origin_name"] = origin_of(read_cgroup(pid))
+        cgroup = read_cgroup(pid)
+        info["origin"], info["origin_name"] = origin_of(cgroup)
+        # Un lancement d'application = un scope : clé du regroupement automatique.
+        info["scope"] = cgroup.rsplit("/", 1)[-1] if info["origin"] == "app" else None
         info["is_service"] = info["origin"] == "service" or pid in service_pids
         info["unit"] = (info["origin_name"] if info["origin"] in ("service", "bureau")
                         else None)
@@ -1351,6 +1384,95 @@ def classify(info, cfg, window_ok):
         + (1 if not info["visible"] else 0) + (1 if info["age"] > 7200 else 0))
 
 
+def _program(info):
+    """Nom de programme servant au regroupement par nom (claude, slack…)."""
+    if info.get("is_agent"):
+        prog = info["name"] if info["name"] in AGENT_NAMES else None
+        idx = _program_index(info["argv"], info["exe"])
+        return prog or (_base(info["argv"][idx]) if idx is not None else info["name"])
+    return info["name"]
+
+
+def _process_group(gtype, ident, members):
+    first = members[0]
+    agents = first["category"] == "agent"
+    projects = {m["project"] for m in members}
+    origins = {(m["origin"], m["origin_reason"]) for m in members}
+    reasons = ["%d %s" % (len(members), "sessions" if agents else "processus")]
+    if len(origins) == 1 and first["origin_reason"]:
+        reasons.append(first["origin_reason"])
+    if agents:
+        reasons.append("mémoire estimée")
+    ports = []
+    for m in members:
+        ports.extend(p for p in m["ports"] if p not in ports)
+    return {
+        "kind": "process_group",
+        "group_type": gtype,
+        "group_key": "%s:%s" % (gtype, ident),
+        "pid": 0,
+        "name": first["name"],
+        "display_name": ("Sessions %s" % ident.capitalize()) if agents else (
+            ident if gtype == "names" else first["display_name"]),
+        "project": first["project"] if len(projects) == 1 else None,
+        "project_name": first["project_name"] if len(projects) == 1 else None,
+        "ports": ports,
+        "rss": sum(m["rss"] for m in members),
+        "uss": sum(m["uss"] for m in members),
+        "pss": sum(m["pss"] for m in members),
+        "swap": sum(m["swap"] for m in members),
+        "cost": sum(m["cost"] for m in members),
+        "age": min(m["age"] for m in members),
+        "category": first["category"],
+        # Comme un projet compose : confirmé seulement si chaque membre l'est.
+        "confirmed": all(m["confirmed"] for m in members),
+        "score": max(m["score"] for m in members),
+        "reasons": reasons,
+        "kill_token": None,
+        "ignore_signature": None,
+        "origin": first["origin"] if len(origins) == 1 else None,
+        "estimated": any(m["estimated"] for m in members),
+        # Arrêt collectif : seulement un lancement d'application dont chaque
+        # membre est arrêtable. Jamais par le nom (affichage seulement), jamais
+        # pour des sessions d'agents (une conversation chacune).
+        "stoppable": gtype == "app" and all(m["stoppable"] and m["kill_token"]
+                                            for m in members),
+        "members": members,
+    }
+
+
+def group_processes(rows, cfg):
+    """Regroupe les lignes d'une même section.
+
+    - par nom : les programmes du réglage « Toujours regrouper » (claude, codex
+      par défaut), pour l'affichage seulement ;
+    - par lancement : les processus d'un même scope app-*.scope (Slack, Spotify),
+      sauf interpréteur générique, si le réglage est actif. Deux python3 dans deux
+      volets tmux n'ont jamais le même scope.
+    """
+    names = set(cfg.get("group_names") or ())
+    buckets, out = {}, []
+    for row in rows:
+        if row["program"] in names:
+            key = ("names", row["program"])
+        elif (cfg.get("group_apps", True) and row.get("scope")
+              and row["name"] not in GENERIC_NAMES
+              and _base(row["exe"]) not in INTERPRETERS):
+            key = ("app", row["scope"])
+        else:
+            out.append(row)
+            continue
+        buckets.setdefault(key, []).append(row)
+    for (gtype, ident), members in buckets.items():
+        if len(members) == 1:
+            out.append(members[0])
+        else:
+            members.sort(key=lambda m: -m["cost"])
+            out.append(_process_group(gtype, ident, members))
+    out.sort(key=lambda r: -r["cost"])
+    return out
+
+
 def build_output(entries, containers, window_ok, started, cfg):
     sections = {"server": [], "orphan": [], "hog": [], "desktop_service": [],
                 "agent": [], "container": []}
@@ -1358,6 +1480,7 @@ def build_output(entries, containers, window_ok, started, cfg):
 
     for info in entries:
         row = {
+            "kind": "process",
             "pid": info["pid"],
             "name": info["name"],
             "display_name": display_name(info),
@@ -1365,7 +1488,9 @@ def build_output(entries, containers, window_ok, started, cfg):
             "project_name": os.path.basename(info["project"]) if info["project"] else None,
             "cwd": info["cwd"],
             "exe": info["exe"],
-            "cmdline": info["cmdline_raw"][:400],
+            # Jamais la ligne de commande brute : voir command_summary().
+            "command_summary": command_summary(info["argv"], info["exe"]),
+            "started_at": info["create_time"],
             "ports": info["ports"],
             "rss": info["rss"],
             "uss": info["uss"],
@@ -1380,7 +1505,10 @@ def build_output(entries, containers, window_ok, started, cfg):
             "kill_token": kill_token(info),
             "ignore_signature": info["ignore_signature"],
             "origin": info.get("origin"),
+            "origin_reason": origin_reason(info.get("origin"), info.get("origin_name")),
             "unit": info.get("unit"),
+            "scope": info.get("scope"),
+            "program": _program(info),
             "estimated": info.get("estimated", False),
             # D1 : un service ne s'arrête pas d'ici (il serait relancé, ou
             # c'est un service du bureau). L'exclure reste possible.
@@ -1400,11 +1528,15 @@ def build_output(entries, containers, window_ok, started, cfg):
             grp["pids"].append(info["pid"])
             grp["ports"].extend(p["port"] for p in info["ports"])
 
+    for key in ("server", "orphan", "hog", "desktop_service", "agent"):
+        sections[key] = group_processes(sections[key], cfg)
+
     # Le signal fenêtre ne gouverne pas les conteneurs : ils n'en ont jamais par
     # construction. Sans wmctrl, ils restent donc confirmables — la prudence de
     # l'invariant 5 n'a pas d'objet ici.
     for row in group_containers(containers or []):
         crow = {
+            "kind": "container",
             "container_id": row["id"],
             "short_id": row["short_id"],
             "pid": 0,
@@ -1415,7 +1547,8 @@ def build_output(entries, containers, window_ok, started, cfg):
             "project_name": row["compose_project"],
             "cwd": row["project_dir"] or "",
             "exe": "",
-            "cmdline": row["image"],
+            "command_summary": row["image"],
+            "started_at": time.time() - row["age"],
             "ports": [{"ip": "", "port": p} for p in row["ports"]],
             "rss": row["mem"], "uss": row["mem"], "pss": row["mem"],
             "swap": row["swap"],
@@ -1639,6 +1772,10 @@ def main():
                     help="charge sous laquelle un conteneur est jugé au repos")
     ap.add_argument("--no-containers", action="store_true",
                     help="ne pas interroger Docker")
+    ap.add_argument("--no-group-apps", action="store_true",
+                    help="ne pas regrouper les processus d'un même lancement d'application")
+    ap.add_argument("--group-names", default="claude,codex",
+                    help="programmes toujours regroupés, séparés par des virgules")
     args = ap.parse_args()
 
     if args.stop_container:
@@ -1690,6 +1827,8 @@ def main():
         "containers": not args.no_containers,
         "container_idle": args.container_idle,
         "container_cpu_pct": args.container_cpu_pct,
+        "group_apps": not args.no_group_apps,
+        "group_names": [n.strip() for n in args.group_names.split(",") if n.strip()],
     }
     result = scan(cfg)
 
@@ -1732,7 +1871,10 @@ def render(res):
         print("=== %s (%d) ===" % (titles[key], len(rows)))
         for r in rows:
             flag = "CONFIRME" if r["confirmed"] else "suspect "
-            if key != "container":
+            if r["kind"] == "process_group":
+                ident = "%d %s" % (len(r["members"]),
+                                   "sessions" if key == "agent" else "processus")
+            elif key != "container":
                 ident = "pid=%d" % r["pid"]
             elif len(r["members"]) > 1:
                 ident = "%d conteneurs" % len(r["members"])
@@ -1743,6 +1885,9 @@ def render(res):
                      "rss" if r.get("estimated") else "uss",
                      r["uss"] / MB, r["swap"] / MB))
             print("           %s" % " · ".join(r["reasons"]))
+            if r["kind"] == "process_group":
+                print("           membres : %s" % ", ".join(
+                    "%s (pid %d)" % (m["display_name"], m["pid"]) for m in r["members"]))
         print()
 
 

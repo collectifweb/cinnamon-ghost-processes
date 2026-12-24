@@ -812,6 +812,115 @@ class TestContainerStop(ContainerHarness):
         self.assertEqual(self.posts, [])
 
 
+def prow(pid, name="slack", category="desktop_service", cost=100 * MB, confirmed=False,
+         scope=None, program=None, exe="/usr/lib/slack/slack", stoppable=True,
+         origin=None, estimated=False):
+    """Ligne de processus telle que build_output() la produit, pour le regroupement."""
+    return {"kind": "process", "pid": pid, "name": name, "display_name": name,
+            "project": None, "project_name": None, "ports": [], "rss": cost,
+            "uss": cost, "pss": cost, "swap": 0, "cost": cost, "age": 3600,
+            "category": category, "confirmed": confirmed, "score": 1, "reasons": [],
+            "kill_token": "t%d" % pid, "ignore_signature": "s%d" % pid,
+            "origin": origin, "origin_reason": None, "estimated": estimated,
+            "stoppable": stoppable, "scope": scope, "program": program or name,
+            "exe": exe}
+
+
+class TestProcessGroups(unittest.TestCase):
+    CFG = dict(CFG, group_apps=True, group_names=["claude", "codex"])
+
+    def test_un_lancement_d_application_regroupe_et_arretable(self):
+        rows = gs.group_processes([prow(1, scope="app-slack-12.scope", cost=300 * MB),
+                                   prow(2, scope="app-slack-12.scope"),
+                                   prow(3, scope="app-slack-12.scope")], self.CFG)
+        self.assertEqual(len(rows), 1)
+        grp = rows[0]
+        self.assertEqual(grp["kind"], "process_group")
+        self.assertEqual(grp["group_type"], "app")
+        self.assertEqual(grp["cost"], 500 * MB)
+        self.assertEqual([m["pid"] for m in grp["members"]], [1, 2, 3])
+        self.assertTrue(grp["stoppable"])
+        self.assertIn("3 processus", grp["reasons"])
+
+    def test_deux_lancements_ou_interpreteur_generique_jamais_regroupes(self):
+        rows = gs.group_processes([
+            prow(1, scope="app-slack-12.scope"), prow(2, scope="app-slack-13.scope"),
+            prow(3, name="python3", exe="/usr/bin/python3.12", scope="app-x-1.scope"),
+            prow(4, name="python3", exe="/usr/bin/python3.12", scope="app-x-1.scope"),
+            prow(5, name="vite", scope=None), prow(6, name="vite", scope=None)], self.CFG)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(r["kind"] == "process" for r in rows))
+
+    def test_sessions_d_agents_regroupees_sans_arret_collectif(self):
+        rows = gs.group_processes([
+            prow(i, name="claude", category="agent", estimated=True,
+                 scope="tmux-spawn-%d.scope" % i) for i in range(1, 5)], self.CFG)
+        self.assertEqual(len(rows), 1)
+        grp = rows[0]
+        self.assertEqual(grp["display_name"], "Sessions Claude")
+        self.assertFalse(grp["stoppable"], "une conversation par session")
+        self.assertTrue(all(m["stoppable"] for m in grp["members"]),
+                        "chaque session reste arrêtable seule")
+        self.assertTrue(grp["estimated"])
+        self.assertIn("4 sessions", grp["reasons"])
+
+    def test_groupe_confirme_seulement_si_chaque_membre_l_est(self):
+        rows = gs.group_processes([prow(1, scope="app-a-1.scope", confirmed=True),
+                                   prow(2, scope="app-a-1.scope", confirmed=False)],
+                                  self.CFG)
+        self.assertFalse(rows[0]["confirmed"])
+
+    def test_un_membre_non_arretable_retire_l_arret_collectif(self):
+        rows = gs.group_processes([prow(1, scope="app-a-1.scope"),
+                                   prow(2, scope="app-a-1.scope", stoppable=False)],
+                                  self.CFG)
+        self.assertFalse(rows[0]["stoppable"])
+
+    def test_reglages_desactives(self):
+        cfg = dict(CFG, group_apps=False, group_names=[])
+        rows = gs.group_processes([prow(1, scope="app-a-1.scope"),
+                                   prow(2, scope="app-a-1.scope"),
+                                   prow(3, name="claude", category="agent"),
+                                   prow(4, name="claude", category="agent")], cfg)
+        self.assertEqual(len(rows), 4)
+
+    def test_regroupement_par_nom_du_reglage(self):
+        cfg = dict(CFG, group_apps=False, group_names=["slack"])
+        rows = gs.group_processes([prow(1, scope="app-slack-1.scope"),
+                                   prow(2, scope="app-slack-2.scope")], cfg)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["group_type"], "names")
+        self.assertFalse(rows[0]["stoppable"], "un nom ne donne aucun droit d'arrêt")
+
+
+class TestCommandSummary(unittest.TestCase):
+    def test_ce_qui_est_reconnu(self):
+        cases = [
+            (["npm", "run", "dev"], "", "npm run dev"),
+            (["python3", "-m", "flask", "run"], "", "python3 -m flask run"),
+            (["node", "/p/node_modules/.bin/vite", "preview", "--port", "5182"], "",
+             "node vite preview"),
+            (["python3", "manage.py", "runserver", "0.0.0.0:8000"], "",
+             "python3 manage.py runserver"),
+            (["/usr/bin/syncthing", "serve", "--no-browser"], "", "syncthing serve"),
+        ]
+        for argv, exe, expected in cases:
+            self.assertEqual(gs.command_summary(argv, exe), expected, argv)
+
+    def test_rien_de_ce_qui_ne_l_est_pas(self):
+        cases = [
+            (["/home/u/.local/bin/claude", "--remote-control", "Chef CW",
+              "Consigne : relis le contrat du client X"], "claude"),
+            (["curl", "-H", "Authorization: Bearer abc", "https://h/x?cle=1"], "curl"),
+            (["python3", "-c", "print('jeton-secret')"], "python3"),
+            (["python3", "https://h/x?cle=secret"], "python3"),
+            (["outil", "--token", "abc123", "jeton-en-clair"], "outil"),
+            (["npm", "run", "mon-script-prive"], "npm run"),
+        ]
+        for argv, expected in cases:
+            self.assertEqual(gs.command_summary(argv, ""), expected, argv)
+
+
 class FakeProc:
     """Processus imité pour scan() : seuls les appels réellement faits par le
     moteur existent. Les PID sont au-delà de pid_max : os.getpgid() échoue."""
@@ -955,6 +1064,20 @@ class TestScanEndToEnd(unittest.TestCase):
         self.assertEqual(res["totals"]["confirmed_count"], len(confirmed))
         self.assertEqual(res["totals"]["confirmed_bytes"],
                          sum(self.rows[p]["cost"] for p in confirmed))
+
+    def test_sessions_regroupees_par_le_reglage(self):
+        for name in ("Chef CW", "Chef Carange"):
+            self.add("claude", ["/home/u/.local/bin/claude", "--name", name],
+                     exe="/home/u/.local/share/claude/versions/2.1", cgroup=self.TMUX)
+        self.by_pid = {p.pid: p for p in self.procs}
+        res = gs.scan(dict(CFG, containers=False, group_names=["claude", "codex"]))
+        agents = res["sections"]["agent"]
+        self.assertEqual(len(agents), 1)
+        self.assertEqual(agents[0]["kind"], "process_group")
+        self.assertEqual(sorted(m["display_name"] for m in agents[0]["members"]),
+                         ["Chef CW (claude)", "Chef Carange (claude)"])
+        self.assertNotIn("cmdline", agents[0]["members"][0],
+                         "jamais la ligne de commande brute dans le JSON")
 
     def test_serveur_utilise_par_une_autre_session(self):
         self.projects = {"/home/u/site": 1}

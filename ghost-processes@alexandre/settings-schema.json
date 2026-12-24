@@ -64,6 +64,23 @@
         "description": "Âge minimal d'un orphelin avant signalement"
     },
 
+    "head-group": {
+        "type": "header",
+        "description": "Regroupement"
+    },
+    "group-apps": {
+        "type": "checkbox",
+        "default": true,
+        "description": "Regrouper les processus d'une même application",
+        "tooltip": "Les processus d'un même lancement (Slack, Spotify…) forment une seule ligne, dépliable. Arrêter la ligne les arrête tous, après avoir revérifié chacun."
+    },
+    "group-names": {
+        "type": "entry",
+        "default": "claude, codex",
+        "description": "Toujours regrouper ces programmes",
+        "tooltip": "Noms de programmes séparés par des virgules. Ce regroupement ne sert qu'à l'affichage : chaque processus reste arrêtable seul, jamais tous d'un coup."
+    },
+
     "head-containers": {
         "type": "header",
         "description": "Conteneurs Docker"

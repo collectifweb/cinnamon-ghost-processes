@@ -29,6 +29,19 @@ const SECTIONS = [
     { key: "agent", title: "Sessions d'agents" }
 ];
 
+// Lignes de processus, membres des groupes compris : chaque processus garde
+// son propre jeton, et c'est lui que l'arrêt revalide.
+function processRows(data) {
+    let out = [];
+    SECTIONS.forEach((def) => {
+        (data.sections[def.key] || []).forEach((row) => {
+            if (row.kind === "process") out.push(row);
+            else if (row.kind === "process_group") out.push(...row.members);
+        });
+    });
+    return out;
+}
+
 function formatSize(bytes) {
     if (bytes >= 1024 * MB) return (bytes / (1024 * MB)).toFixed(1) + " Go";
     return Math.round(bytes / MB) + " Mo";
@@ -67,7 +80,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         ["show-label", "warn-mb", "refresh-seconds", "hog-mb",
          "min-age-server", "min-age-orphan", "term-wait",
-         "scan-containers", "container-idle", "container-cpu-pct"].forEach((key) => {
+         "scan-containers", "container-idle", "container-cpu-pct",
+         "group-apps", "group-names"].forEach((key) => {
             this.settings.bind(key, key.replace(/-/g, "_"), () => this._onSettingsChanged());
         });
 
@@ -156,7 +170,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         // Un projet compose porte déjà son nom en titre : inutile de le répéter.
         if (row.project_name && row.project_name !== row.display_name)
             bits.push(row.project_name);
-        if (!row.members) bits.push("PID " + row.pid);
+        if (row.kind === "process") bits.push("PID " + row.pid);
+        else if (row.kind === "process_group") bits.push(row.reasons[0]);
         else if (row.members.length > 1) bits.push(row.members.length + " conteneurs");
         else bits.push("conteneur " + row.short_id);
         bits.push(formatAge(row.age));
@@ -176,13 +191,16 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         // Sans jeton (identité non établie), rien à arrêter : pas de bouton.
         // Le moteur décide : pas de bouton pour un service (D1).
-        let stoppable = row.members
-            ? row.members.every((m) => m.kill_token)
-            : !!row.kill_token && row.stoppable !== false;
+        let stoppable;
+        if (row.kind === "container") stoppable = row.members.every((m) => m.kill_token);
+        // Groupe de processus : l'arrêt collectif passe par --batch, qui revalide
+        // chaque membre ; tant qu'il n'existe pas, pas de bouton.
+        else if (row.kind === "process_group") stoppable = false;
+        else stoppable = !!row.kill_token && row.stoppable !== false;
         let killBtn = new St.Button({
             visible: stoppable,
             child: new St.Icon({
-                icon_name: row.members ? "media-playback-stop" : "window-close",
+                icon_name: row.kind === "container" ? "media-playback-stop" : "window-close",
                 icon_type: St.IconType.SYMBOLIC, icon_size: 16
             }),
             style: "padding: 4px;"
@@ -216,9 +234,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         // Oublier un processus résistant qui a fini par s'arrêter, ou dont le PID
         // a été repris : son jeton n'apparaît plus dans l'analyse.
         let tokens = new Set();
-        SECTIONS.forEach((def) => {
-            (data.sections[def.key] || []).forEach((row) => tokens.add(row.kill_token));
-        });
+        processRows(data).forEach((row) => tokens.add(row.kill_token));
         this._resisted.forEach((t) => { if (!tokens.has(t)) this._resisted.delete(t); });
 
         let total = data.totals.confirmed_bytes;
@@ -261,16 +277,14 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         // L'arrêt forcé n'est proposé qu'au processus qui vient de résister, et
         // seulement tant que l'analyse le voit encore sous le même jeton.
         this._forceSection.removeAll();
-        SECTIONS.forEach((def) => {
-            (data.sections[def.key] || []).forEach((row) => {
-                if (row.members || !this._resisted.has(row.kill_token)) return;
-                let item = new PopupMenu.PopupIconMenuItem(
-                    "Forcer l'arrêt : " + row.display_name + ", PID " + row.pid,
-                    "process-stop", St.IconType.SYMBOLIC);
-                item.label.style = "color: #e07a5f; font-weight: bold;";
-                item.connect("activate", () => this._kill(row, true));
-                this._forceSection.addMenuItem(item);
-            });
+        processRows(data).forEach((row) => {
+            if (!this._resisted.has(row.kill_token)) return;
+            let item = new PopupMenu.PopupIconMenuItem(
+                "Forcer l'arrêt : " + row.display_name + ", PID " + row.pid,
+                "process-stop", St.IconType.SYMBOLIC);
+            item.label.style = "color: #e07a5f; font-weight: bold;";
+            item.connect("activate", () => this._kill(row, true));
+            this._forceSection.addMenuItem(item);
         });
     }
 
@@ -321,6 +335,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             "--container-idle", String(this.container_idle),
             "--container-cpu-pct", String(this.container_cpu_pct)];
         if (!this.scan_containers) argv.push("--no-containers");
+        if (!this.group_apps) argv.push("--no-group-apps");
+        argv.push("--group-names", String(this.group_names || ""));
         return extra ? argv.concat(extra) : argv.concat(["--json"]);
     }
 
@@ -395,7 +411,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     _kill(row, force) {
         // Un conteneur ne s'arrête pas par un signal : `docker stop` laisse
         // l'image et les volumes en place, l'arrêt est réversible.
-        if (row.members) {
+        if (row.kind === "container") {
             this._stopContainer(row);
             return;
         }
@@ -494,7 +510,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             docker_unreachable: "Docker ne répond plus.",
             inspect_illisible: "Réponse de Docker illisible."
         };
-        if (row.members) {
+        if (row.kind === "container") {
             messages.token_mismatch = (row.members.length > 1
                 ? "Un conteneur du projet a changé depuis l'analyse : rien n'a été arrêté. "
                 : "Le conteneur a changé depuis l'analyse : arrêt refusé par sécurité. ")

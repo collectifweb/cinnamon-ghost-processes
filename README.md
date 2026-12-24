@@ -57,6 +57,20 @@ signalement, dont l'origine du processus (lancé dans tmux, dans un terminal, pa
 application ou par un service), lue dans son cgroup. Deux boutons : arrêter, ou
 exclure définitivement.
 
+Les processus semblables se regroupent sur une ligne (deux réglages) :
+
+- **par lancement d'application** : les processus d'un même lancement (même scope
+  `app-*.scope`) forment une ligne, arrêtable d'un coup. Deux `python3` lancés dans
+  deux volets tmux ne sont jamais réunis ;
+- **par nom** : les programmes listés dans « Toujours regrouper ces programmes »
+  (`claude, codex` par défaut). Pour l'affichage seulement : chaque processus reste
+  arrêtable seul, jamais tous d'un coup.
+
+Un groupe n'est confirmé que si chacun de ses membres l'est. Aucune ligne n'affiche la
+commande brute : le moteur n'en garde qu'un résumé fait de ce qu'il reconnaît
+(programme, script, sous-commande comme `npm run dev`), sans valeur d'option, URL ni
+consigne d'agent.
+
 ## En ligne de commande
 
 Le moteur s'utilise seul, sans l'applet :
@@ -179,7 +193,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-83 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+93 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
