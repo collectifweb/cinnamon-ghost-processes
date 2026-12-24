@@ -30,7 +30,8 @@ NO_IGNORE = {"commands": [], "projects": [], "once": []}
 
 def make(name, exe="", cwd="", argv=None, ports=None, ppid=100, rss=50 * MB,
          swap=0, uss=None, age=10 * HOUR, visible=False, project=None,
-         is_service=False, is_desktop_app=False):
+         is_service=False, is_desktop_app=False, connected=False,
+         connections_ok=True):
     """Construit une fixture de processus prête pour classify()."""
     argv = argv if argv is not None else [exe or name]
     info = {
@@ -42,6 +43,7 @@ def make(name, exe="", cwd="", argv=None, ports=None, ppid=100, rss=50 * MB,
         "pss": rss, "age": age, "ports": ports or [],
         "visible": visible, "project": project,
         "is_service": is_service, "is_desktop_app": is_desktop_app,
+        "connected": connected, "connections_ok": connections_ok,
     }
     return info
 
@@ -295,6 +297,60 @@ class TestDevCommand(unittest.TestCase):
         self.assertFalse(info["confirmed"])
 
 
+class TestServerInUse(unittest.TestCase):
+    """Un serveur auquel quelqu'un est connecté n'est pas oublié (cas réel du
+    2026-12-24 : un serveur PHP lancé par une autre session, utilisé, confirmé
+    au bout de 5 min)."""
+
+    def server(self, **kw):
+        base = dict(exe="/usr/bin/php8.3", cwd="/home/u/site",
+                    argv=["php", "-S", "127.0.0.1:8080"],
+                    ports=[{"ip": "127.0.0.1", "port": 8080}],
+                    age=20 * 60, project="/home/u/site")
+        base.update(kw)
+        return classify(make("php8.3", **base))
+
+    def test_serveur_connecte_reste_suspect(self):
+        info = self.server(connected=True)
+        self.assertEqual(info["category"], "server")
+        self.assertFalse(info["confirmed"])
+        self.assertIn("connexion en cours", info["reasons"])
+
+    def test_serveur_sans_connexion_confirme(self):
+        self.assertTrue(self.server()["confirmed"])
+
+    def test_connexions_illisibles_ne_confirment_pas(self):
+        info = self.server(connections_ok=False)
+        self.assertFalse(info["confirmed"])
+        self.assertIn("connexions illisibles", info["reasons"])
+
+    def test_orphelin_connecte_reste_suspect(self):
+        # Sans la garde dans la branche orphelin, il y tomberait confirmé.
+        info = self.server(ppid=1, connected=True, project="/home/u/site",
+                           age=2 * HOUR)
+        self.assertFalse(info["confirmed"])
+
+    def test_orphelin_sans_port_ne_depend_pas_des_connexions(self):
+        info = classify(make(
+            "python3", exe="/home/u/p/.venv/bin/python3", cwd="/home/u/p",
+            argv=["python3", "worker.py"], ppid=1, age=5 * HOUR,
+            project="/home/u/p", connections_ok=False))
+        self.assertEqual(info["category"], "orphan")
+        self.assertTrue(info["confirmed"])
+
+    def test_lecture_des_connexions_en_echec(self):
+        saved = gs.psutil.net_connections
+        def boom(kind="tcp"):
+            raise gs.psutil.AccessDenied()
+        gs.psutil.net_connections = boom
+        try:
+            ports, busy, served = gs.listening_ports()
+        finally:
+            gs.psutil.net_connections = saved
+        self.assertIsNone(busy)
+        self.assertIsNone(served)
+
+
 class TestEdgeCases(unittest.TestCase):
     def test_cwd_inaccessible(self):
         info = classify(make("node", exe="/usr/bin/node", cwd="",
@@ -537,14 +593,46 @@ class TestContainerPlumbing(ContainerHarness):
         del self.stats[cid]
         row = self.scan()["opaque"]
         self.assertFalse(row["confirmed"])
-        self.assertIn("activité illisible, jamais confirmé", row["reasons"])
+        self.assertIn("mesure indisponible (processeur), jamais confirmé", row["reasons"])
 
     def test_un_membre_illisible_garde_tout_le_projet(self):
         cids = self.wp_env()
         del self.stats[cids["cli"]]
         line = self.lines()["wp-env-siteweb-9d5bbd42"]
         self.assertFalse(line["confirmed"])
-        self.assertIn("activité illisible, jamais confirmé", line["reasons"])
+        self.assertIn("mesure indisponible (processeur), jamais confirmé", line["reasons"])
+
+    def test_compteur_processeur_partiel_jamais_confirme(self):
+        """cpu.stat illisible : le compteur valait zéro, donc « n'a rien fait »."""
+        cid = self.add("partiel", started_ago=5 * 86400)
+        self.stats[cid]["cpu_usec"] = None
+        row = self.scan()["partiel"]
+        self.assertFalse(row["confirmed"])
+        self.assertIsNone(row["cpu_pct"])
+        self.assertNotIn(cid, self.cache or {}, "aucun faux relevé dans le cache")
+
+    def test_historique_vrai_garde_quand_la_mesure_manque(self):
+        cid = self.add("partiel", started_ago=5 * 86400, cpu_sec=19.0)
+        self.scan()
+        before = dict(self.cache[cid])
+        self.stats[cid]["cpu_usec"] = None
+        self.scan(now=self.NOW + 60)
+        self.assertEqual(self.cache[cid], before)
+
+    def test_date_de_demarrage_illisible_jamais_confirmee(self):
+        """Repli sur Created : un conteneur relancé paraîtrait vieux et inactif."""
+        self.add("sans-date", started_ago=5 * 86400)
+        self.containers[0]["_started_iso"] = "illisible"
+        row = self.scan()["sans-date"]
+        self.assertFalse(row["confirmed"])
+        self.assertIn("date de démarrage inconnue", row["reasons"])
+
+    def test_connexions_illisibles_aucun_conteneur_confirme(self):
+        self.add("djmtl_crm_mariadb", cpu_sec=19.2)
+        rows = gs.scan_containers(CFG, None, NO_IGNORE, self.NOW)
+        self.assertFalse(rows[0]["confirmed"])
+        self.assertIn("mesure indisponible (connexions), jamais confirmé",
+                      rows[0]["reasons"])
 
     def test_ports_ipv4_et_ipv6_ne_comptent_qu_une_fois(self):
         cid = self.add("web", ports=())

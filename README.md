@@ -169,7 +169,7 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-63 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+73 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
@@ -182,8 +182,12 @@ dont la consigne cite « vite » ou un chemin `node_modules`.
   processus n'est confirmé** : l'applet devient volontairement prudent plutôt que
   bavard. Les conteneurs, qui n'ont jamais de fenêtre, restent jugés sur leur
   inactivité.
-- Un conteneur dont les compteurs du noyau sont illisibles reste affiché, mais n'est
-  jamais confirmé : sans mesure, rien ne prouve qu'il est inactif.
+- Une mesure indisponible n'est jamais prise pour de l'inactivité. Un conteneur dont
+  le compteur processeur, la date de démarrage ou les connexions sont illisibles reste
+  affiché, mais n'est jamais confirmé. Un serveur dont les connexions sont illisibles
+  non plus.
+- Un serveur auquel quelqu'un est connecté (un onglet ouvert, une autre session qui
+  s'en sert) n'est pas confirmé, même lancé depuis un projet sans fenêtre.
 - La détection est une heuristique. Un processus atypique peut être manqué, et un
   cas limite signalé à tort — d'où les suspects, jamais comptés au total, et le
   bouton d'exclusion.

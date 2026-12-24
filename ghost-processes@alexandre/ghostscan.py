@@ -302,7 +302,9 @@ def cgroup_stats(cid):
                         break
         except (OSError, ValueError, IndexError):
             pass
-        cpu_usec = 0
+        # None et non zéro si le compteur manque : zéro voudrait dire « n'a rien
+        # fait », ce que rien ne prouve.
+        cpu_usec = None
         try:
             with open(os.path.join(base, "cpu.stat"), "rb") as fh:
                 for line in fh:
@@ -716,14 +718,22 @@ def has_window_in_tree(pid, procs, wins):
 
 
 def listening_ports():
-    """Ports en écoute par PID, et ports locaux ayant au moins une connexion établie.
+    """Ports en écoute par PID, et connexions établies.
 
-    Les deux se lisent dans la même passe : net_connections() parcourt déjà
-    /proc/net/tcp en entier, le repayer pour les connexions établies serait du
-    gaspillage. Les ports occupés servent à savoir si un conteneur est utilisé.
+    Tout se lit dans la même passe : net_connections() parcourt déjà /proc/net/tcp
+    en entier, le repayer pour les connexions établies serait du gaspillage.
+
+    Retourne (ports, busy, served) :
+    - busy : ports locaux ayant une connexion établie, tous processus confondus.
+      Sert aux conteneurs, dont le relais docker-proxy tourne sous root (PID illisible).
+    - served : pour chacun de nos processus, ses ports locaux en connexion établie.
+      Un serveur dont un port d'écoute a une connexion est utilisé.
+    busy et served valent None si la lecture a échoué : « aucune connexion » ne
+    doit jamais être déduit d'une mesure impossible.
     """
     ports = {}
     busy = set()
+    served = {}
     try:
         for conn in psutil.net_connections(kind="tcp"):
             if conn.status == psutil.CONN_LISTEN and conn.pid:
@@ -731,9 +741,11 @@ def listening_ports():
                     {"ip": conn.laddr.ip, "port": conn.laddr.port})
             elif conn.status == psutil.CONN_ESTABLISHED and conn.laddr:
                 busy.add(conn.laddr.port)
+                if conn.pid:
+                    served.setdefault(conn.pid, set()).add(conn.laddr.port)
     except (psutil.Error, OSError):
-        pass
-    return ports, busy
+        return ports, None, None
+    return ports, busy, served
 
 
 def scan(cfg):
@@ -743,7 +755,7 @@ def scan(cfg):
 
     wins, window_ok = window_pids()
     procs = collect(uid)
-    ports, busy_ports = listening_ports()
+    ports, busy_ports, served = listening_ports()
     service_pids = systemd_user_service_pids()
     desktop_bins = desktop_app_binaries()
     ignored = load_ignored()
@@ -816,6 +828,9 @@ def scan(cfg):
             "pgid": pgid, "sid": sid,
             "rss": rss, "swap": swap, "age": age, "ports": proc_ports,
             "visible": visible,
+            "connections_ok": served is not None,
+            "connected": bool(served is not None and proc_ports and (
+                {p["port"] for p in proc_ports} & served.get(pid, set()))),
             "project": find_project_root(cwd),
             "is_service": pid in service_pids,
             "is_desktop_app": is_desktop_app(meta["name"], exe, desktop_bins),
@@ -893,14 +908,19 @@ def container_reasons(row):
                        % (len(row["services"]), ", ".join(row["services"])))
     elif row["compose_project"]:
         reasons.append("projet %s" % row["compose_project"])
-    reasons.append("démarré il y a %s" % human_duration(row["age"]))
-    if not row["measured"]:
-        reasons.append("activité illisible, jamais confirmé")
-    elif row["connected"]:
+    if "date de démarrage" in row["unmeasured"]:
+        reasons.append("date de démarrage inconnue")
+    else:
+        reasons.append("démarré il y a %s" % human_duration(row["age"]))
+    if row["connected"]:
         reasons.append("connexion en cours")
-    elif row["idle_for"] >= 60:
+    elif row["measured"] and row["idle_for"] >= 60:
         reasons.append("inutilisé depuis %s" % human_duration(row["idle_for"]))
-    reasons.append("%.2f %% de processeur" % row["cpu_pct"])
+    if row["cpu_pct"] is not None:
+        reasons.append("%.2f %% de processeur" % row["cpu_pct"])
+    if not row["measured"]:
+        reasons.append("mesure indisponible (%s), jamais confirmé"
+                       % ", ".join(row["unmeasured"]))
     return reasons
 
 
@@ -928,11 +948,12 @@ def scan_containers(cfg, busy_ports, ignored, now):
             continue
 
         stats = cgroup_stats(cid)
-        cpu_usec = stats["cpu_usec"] if stats else 0
+        cpu_usec = stats["cpu_usec"] if stats else None
 
         # StartedAt plutôt que Created : un conteneur relancé a un compteur
         # processeur remis à zéro, et le dater de sa création ferait conclure à
-        # une longue inactivité alors qu'il vient de démarrer.
+        # une longue inactivité alors qu'il vient de démarrer. Sans StartedAt,
+        # Created ne sert qu'à l'affichage : la date de démarrage reste inconnue.
         started_at = 0.0
         status, body = docker_request("GET", "/v1.41/containers/%s/json" % cid)
         if status == 200:
@@ -940,7 +961,8 @@ def scan_containers(cfg, busy_ports, ignored, now):
                 started_at = _parse_iso(json.loads(body)["State"]["StartedAt"])
             except (ValueError, KeyError, TypeError):
                 started_at = 0.0
-        if not started_at:
+        started_known = bool(started_at)
+        if not started_known:
             started_at = float(entry.get("Created") or now)
         age = max(1.0, now - started_at)
 
@@ -974,7 +996,27 @@ def scan_containers(cfg, busy_ports, ignored, now):
         if record.get("started") != started_at:
             record = {}          # conteneur relancé : l'historique ne vaut plus
 
-        connected = any(p in busy_ports for p in row["ports"])
+        # Une mesure indisponible n'est jamais une preuve d'inactivité : le
+        # conteneur reste visible, n'est pas confirmé, et aucun faux relevé n'est
+        # écrit dans le cache.
+        row["unmeasured"] = [label for label, ok in (
+            ("processeur", cpu_usec is not None),
+            ("date de démarrage", started_known),
+            ("connexions", busy_ports is not None)) if not ok]
+        row["measured"] = not row["unmeasured"]
+        row["connected"] = bool(busy_ports) and any(p in busy_ports for p in row["ports"])
+        row["kill_token"] = container_token(cid, started_at)
+
+        if not row["measured"]:
+            row["cpu_pct"] = None
+            row["idle_for"] = 0.0
+            row["confirmed"] = False
+            row["reasons"] = container_reasons(row)
+            rows.append(row)
+            if record:
+                fresh[cid] = record      # l'historique vrai est gardé tel quel
+            continue
+
         last_at, last_cpu = record.get("at"), record.get("cpu")
         if last_at and last_cpu is not None and now > last_at and cpu_usec >= last_cpu:
             rate = (cpu_usec - last_cpu) / 1e6 / (now - last_at)
@@ -988,17 +1030,12 @@ def scan_containers(cfg, busy_ports, ignored, now):
         busy_at = record.get("busy_at")
         if busy_at is None:
             busy_at = now if working else started_at
-        if connected or working:
+        if row["connected"] or working:
             busy_at = now
 
         row["cpu_pct"] = round(rate * 100.0, 3)
-        row["connected"] = connected
         row["idle_for"] = max(0.0, now - busy_at)
-        # Sans compteurs lisibles, la charge vaut zéro par défaut : le conteneur
-        # paraîtrait inactif sans que rien ne le prouve. Visible, jamais confirmé.
-        row["measured"] = stats is not None
-        row["confirmed"] = row["measured"] and row["idle_for"] >= cfg["container_idle"]
-        row["kill_token"] = container_token(cid, started_at)
+        row["confirmed"] = row["idle_for"] >= cfg["container_idle"]
         row["reasons"] = container_reasons(row)
         rows.append(row)
         fresh[cid] = {"cpu": cpu_usec, "at": now, "busy_at": busy_at,
@@ -1054,9 +1091,11 @@ def group_containers(rows):
             "mem": sum(m["mem"] for m in members),
             "swap": sum(m["swap"] for m in members),
             "age": min(m["age"] for m in members),
-            "cpu_pct": round(sum(m["cpu_pct"] for m in members), 3),
+            "cpu_pct": (round(sum(m["cpu_pct"] for m in members), 3)
+                        if all(m["cpu_pct"] is not None for m in members) else None),
             "connected": any(m["connected"] for m in members),
             "measured": all(m["measured"] for m in members),
+            "unmeasured": sorted({u for m in members for u in m["unmeasured"]}),
             "idle_for": min(m["idle_for"] for m in members),
             "confirmed": all(m["confirmed"] for m in members),
             "kill_token": None,
@@ -1086,6 +1125,10 @@ def classify(info, cfg, window_ok):
 
         reasons.append("écoute %s" % ", ".join(
             "%s:%d" % (p["ip"], p["port"]) for p in info["ports"][:3]))
+        if info["connected"]:
+            reasons.append("connexion en cours")
+        elif not info["connections_ok"]:
+            reasons.append("connexions illisibles")
     if info["project"]:
         reasons.append("projet %s" % os.path.basename(info["project"]))
     if dev_exec:
@@ -1106,16 +1149,21 @@ def classify(info, cfg, window_ok):
     # serveur lancé depuis un projet : la présence d'un lanceur ne l'innocente pas.
     # Le discriminant est l'ancrage dans une racine de projet.
 
+    # Un serveur auquel quelqu'un est connecté sert encore, quelle que soit la
+    # branche : un serveur connecté dont le parent est mort reste un suspect. Et
+    # des connexions illisibles ne prouvent pas qu'il n'y en a aucune.
+    unused = info["connections_ok"] and not info["connected"]
+
     # 1. Serveur de dev oublié
     if (info["ports"] and info["project"] and (dev_exec or dev_cmd)
             and not info["visible"] and info["age"] >= cfg["min_age_server"]):
         info["category"] = "server"
-        info["confirmed"] = window_ok
+        info["confirmed"] = window_ok and unused
     # 2. Orphelin de projet
     elif (info["ppid"] <= 1 and info["project"] and (dev_exec or dev_cmd)
             and not info["visible"] and info["age"] >= cfg["min_age_orphan"]):
         info["category"] = "orphan"
-        info["confirmed"] = window_ok
+        info["confirmed"] = window_ok and (unused or not info["ports"])
     # 3. Section dédiée : affichés avec leur coût, jamais comptés au badge.
     elif known_app:
         info["category"] = "desktop_service"
