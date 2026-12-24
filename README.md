@@ -125,7 +125,10 @@ deux, le PID peut avoir été recyclé par un autre processus.
 
 S'y ajoutent : restriction aux processus vous appartenant, liste de protection par
 nom et par chemin, refus de tout ancêtre de la session Cinnamon, et arrêt forcé
-derrière une confirmation distincte.
+derrière une action distincte. Le bouton d'arrêt envoie toujours un arrêt propre.
+Si le processus y résiste, une notification le signale et une entrée « Forcer
+l'arrêt » apparaît en tête du menu, pour ce processus seulement. Elle disparaît s'il
+finit par s'arrêter, ou si son PID est repris par un autre programme.
 
 Vérifié en conditions réelles : un jeton falsifié est refusé, et `cinnamon` reste
 refusé **même avec son jeton valide**.

@@ -59,6 +59,9 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this._destroyed = false;
         this._last = null;
         this._cancellable = null;
+        // Jetons des processus qui ont résisté à l'arrêt propre. Le jeton contient
+        // create_time : un PID repris par un autre programme ne correspond plus.
+        this._resisted = new Set();
 
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         ["show-label", "warn-mb", "refresh-seconds", "hog-mb",
@@ -92,6 +95,10 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
         this._summary = new PopupMenu.PopupMenuItem("Analyse en cours…", { reactive: false });
         this.menu.addMenuItem(this._summary);
+
+        // En tête, pas dans une sous-section repliée : la notification renvoie ici.
+        this._forceSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._forceSection);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._sections = {};
@@ -198,6 +205,14 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     _render(data) {
         if (this._destroyed) return;
 
+        // Oublier un processus résistant qui a fini par s'arrêter, ou dont le PID
+        // a été repris : son jeton n'apparaît plus dans l'analyse.
+        let tokens = new Set();
+        SECTIONS.forEach((def) => {
+            (data.sections[def.key] || []).forEach((row) => tokens.add(row.kill_token));
+        });
+        this._resisted.forEach((t) => { if (!tokens.has(t)) this._resisted.delete(t); });
+
         let total = data.totals.confirmed_bytes;
         let count = data.totals.confirmed_count;
 
@@ -234,7 +249,25 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         this._renderRows(data);
     }
 
+    _renderForce(data) {
+        // L'arrêt forcé n'est proposé qu'au processus qui vient de résister, et
+        // seulement tant que l'analyse le voit encore sous le même jeton.
+        this._forceSection.removeAll();
+        SECTIONS.forEach((def) => {
+            (data.sections[def.key] || []).forEach((row) => {
+                if (row.members || !this._resisted.has(row.kill_token)) return;
+                let item = new PopupMenu.PopupIconMenuItem(
+                    "Forcer l'arrêt : " + row.display_name + ", PID " + row.pid,
+                    "process-stop", St.IconType.SYMBOLIC);
+                item.label.style = "color: #e07a5f; font-weight: bold;";
+                item.connect("activate", () => this._kill(row, true));
+                this._forceSection.addMenuItem(item);
+            });
+        });
+    }
+
     _renderRows(data) {
+        this._renderForce(data);
         SECTIONS.forEach((def) => {
             let sub = this._sections[def.key];
             sub.menu.removeAll();
@@ -368,17 +401,24 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 this._notifyKillRefused(row, res.error);
                 return;
             }
-            if (res.result === "still_alive") {
-                // Le SIGKILL revalide le token à son tour : entre les deux, le
-                // PID a pu être recyclé.
-                Main.notify("Processus fantômes",
-                    row.display_name + " (PID " + row.pid + ") résiste à l'arrêt propre. "
-                    + "Utilisez « Arrêt forcé » dans le menu pour insister.");
-                row._resisted = true;
-                this._forceCandidate = row;
+            if (res.result === "still_alive" && force) {
+                Main.notifyError("Processus fantômes",
+                    row.display_name + " (PID " + row.pid + ") est toujours là après "
+                    + "l'arrêt forcé. Actualisez dans un moment pour voir s'il a disparu.");
                 this._scan(true);
                 return;
             }
+            if (res.result === "still_alive") {
+                // Le SIGKILL revalide le token à son tour : entre les deux, le
+                // PID a pu être recyclé.
+                this._resisted.add(row.kill_token);
+                Main.notify("Processus fantômes",
+                    row.display_name + " (PID " + row.pid + ") résiste à l'arrêt propre. "
+                    + "« Forcer l'arrêt » est proposé en haut du menu.");
+                this._scan(true);
+                return;
+            }
+            this._resisted.delete(row.kill_token);
             Main.notify("Processus fantômes",
                 row.display_name + " arrêté — " + formatSize(row.cost) + " libérés.");
             this._scan(true);
