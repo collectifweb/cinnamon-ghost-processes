@@ -70,7 +70,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             this.settings.bind(key, key.replace(/-/g, "_"), () => this._onSettingsChanged());
         });
 
-        this.set_applet_icon_symbolic_name("dialog-information");
+        this._setIcon("idle");
         this.set_applet_tooltip("Processus fantômes — analyse en cours…");
 
         this.menuManager = new PopupMenu.PopupMenuManager(this);
@@ -226,8 +226,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             this.set_applet_label("");
         }
 
-        this.set_applet_icon_symbolic_name(
-            count > 0 ? "dialog-warning" : "object-select");
+        this._setIcon(count > 0 ? "found" : "idle");
 
         // « fantôme » plutôt que « processus » : un conteneur en est un aussi.
         let tip = count === 0
@@ -301,6 +300,13 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
 
     // ---------------------------------------------------------------- scan
 
+    // Icône propre à l'applet, recolorée par le thème comme une icône symbolique :
+    // contour (rien à signaler), silhouette pleine (fantômes confirmés), « ! » (erreur).
+    _setIcon(state) {
+        this.set_applet_icon_symbolic_path(
+            this.metadata.path + "/icons/ghost-" + state + "-symbolic.svg");
+    }
+
     _helperArgs(extra) {
         // argv, jamais une chaîne shell : les chemins de projet et les tokens
         // passent en arguments.
@@ -362,12 +368,12 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             if (err || !data) {
                 global.logError("[" + UUID + "] analyse échouée : " + err);
                 this.set_applet_tooltip("Analyse impossible — voir les journaux");
-                this.set_applet_icon_symbolic_name("dialog-error");
+                this._setIcon("error");
                 return;
             }
             if (data.ok === false) {
                 this.set_applet_label("");
-                this.set_applet_icon_symbolic_name("dialog-error");
+                this._setIcon("error");
                 this.set_applet_tooltip(data.message || "Erreur du helper");
                 this._summary.label.text = data.message || "Erreur du helper";
                 return;

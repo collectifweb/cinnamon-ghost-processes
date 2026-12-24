@@ -35,8 +35,10 @@ Testé sur Linux Mint 22.3 / Cinnamon 6.6.
 ## Utilisation
 
 Le compteur du panneau n'affiche que la mémoire des **fantômes confirmés** —
-jamais celle de vos applications de bureau ni de vos services. Le menu détaille
-cinq sections :
+jamais celle de vos applications de bureau ni de vos services. L'icône, un fantôme
+recoloré par le thème, dit l'état d'un coup d'œil : en contour quand il n'y a rien à
+signaler, pleine quand des fantômes sont confirmés, marquée d'un « ! » quand l'analyse
+a échoué. Le menu détaille cinq sections :
 
 - **Serveurs locaux oubliés** — port ouvert, lancé depuis un projet, sans fenêtre
 - **Orphelins** — parent mort, lancé depuis un projet
