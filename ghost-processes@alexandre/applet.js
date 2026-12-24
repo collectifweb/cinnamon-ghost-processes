@@ -247,6 +247,23 @@ function keepOpen(item) {
     return item;
 }
 
+// Une ligne se met en page elle-même. Cinnamon aligne les éléments d'un menu en
+// colonnes communes à tout le menu (popupMenu.js, getColumnWidths) : la case du
+// mode sélection prenait la largeur du plus long texte du menu, et la barre de
+// défilement d'un sous-menu poussait les boutons hors de la ligne (largeurs
+// négatives dans le journal). Tout le contenu va dans une seule boîte, qui
+// occupe la largeur de la ligne ; le texte cède la place, jamais les boutons.
+function rowBox(item) {
+    item.getColumnWidths = () => [];
+    item.setColumnWidths = () => {};
+    // L'écart que le thème mettait entre les colonnes (popup-menu-item, spacing).
+    let line = new St.BoxLayout({ style: "spacing: 6px;" });
+    item.addActor(line, { span: -1, expand: true });
+    return line;
+}
+// Case et boutons centrés à leur hauteur naturelle, comme addActor les plaçait.
+const CENTERED = { y_fill: false, y_align: St.Align.MIDDLE };
+
 function iconButton(iconName, label, onClick) {
     let btn = new St.Button({
         child: new St.Icon({ icon_name: iconName, icon_type: St.IconType.SYMBOLIC, icon_size: 16 }),
@@ -348,6 +365,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     _renderRow(row, depth, unitIsGroup) {
         let key = rowKey(row);
         let item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+        let line = rowBox(item);
 
         let stoppable = !unitIsGroup && isStoppable(row);
         let selectable = stoppable && this._selecting;
@@ -363,13 +381,14 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 else this._selected.delete(key);
                 this._renderSelectBar();
             });
-            item.addActor(cb.actor, { expand: false });
+            line.add(cb.actor, CENTERED);
         }
 
         // Le trait est dans une boîte horizontale, qui l'étire sur la hauteur de
         // la ligne : posé seul dans l'élément de menu, il serait centré à sa
         // hauteur naturelle, nulle.
-        let outer = new St.BoxLayout({ style: depth ? "padding-left: 18px;" : "" });
+        // Un style vide fait crier St (cr_parser_new_from_buf) : null, pas "".
+        let outer = new St.BoxLayout({ style: depth ? "padding-left: 18px;" : null });
         outer.add(new St.Bin({
             style: "width: 3px; margin-right: 6px; border-radius: 2px;"
                 + (row.confirmed ? " background-color: " + ACCENT + ";" : "")
@@ -398,11 +417,11 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         }
         titleBox.add(new St.Label({
             text: row.display_name,
-            style: row.confirmed ? "font-weight: bold;" : ""
+            style: row.confirmed ? "font-weight: bold;" : null
         }));
         titleBox.add(new St.Label({
             text: "   " + formatCost(row),
-            style: row.confirmed ? "font-weight: bold;" : "",
+            style: row.confirmed ? "font-weight: bold;" : null,
             opacity: row.confirmed ? 255 : SECONDARY
         }));
         box.add(titleBox);
@@ -428,7 +447,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         }
 
         outer.add(box, { expand: true });
-        item.addActor(outer, { expand: true });
+        line.add(outer, { expand: true });
 
         if (pending || this._selecting) return item;
 
@@ -465,7 +484,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                     }
                 });
             }
-            item.addActor(stop, { expand: false });
+            line.add(stop, CENTERED);
         }
 
         if (row.ignore_signature || (row.kind === "process_group"
@@ -473,8 +492,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             let label = row.kind === "process_group"
                 ? "Ne plus signaler les " + row.members.length + " processus de " + row.display_name
                 : "Ne plus signaler " + row.display_name;
-            item.addActor(iconButton("list-remove", label, () => this._ignore(row)),
-                { expand: false });
+            line.add(iconButton("list-remove", label, () => this._ignore(row)), CENTERED);
         }
 
         return item;
@@ -601,10 +619,27 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             this._armed = null;
     }
 
+    // Cinnamon ferme le menu dès que l'acteur qui a le focus clavier disparaît
+    // (popupMenu.js, _onKeyFocusChanged), et l'élément sous la souris prend ce
+    // focus. Cliquer « Sélectionner plusieurs… », « Arrêter ? » ou déplier un
+    // groupe reconstruisait l'élément cliqué, donc fermait le menu ; une analyse
+    // arrivée pendant que la souris était sur une ligne aussi. Avant de
+    // reconstruire, le focus qui est dans une partie reconstruite revient au
+    // menu lui-même, là où Cinnamon le met à l'ouverture.
+    _releaseFocus(parts) {
+        let focus = global.stage.key_focus;
+        if (!focus || !parts.some((part) => part.actor.contains(focus))) return;
+        // Un bouton reconnaissable (« Arrêter ? », déplier) le retrouve ensuite.
+        if (focus._focusKey && !this._focusAfter) this._focusAfter = focus._focusKey;
+        this.menu.actor.grab_key_focus();
+    }
+
     _renderRows(data) {
         if (!data) return;
         this._shown = data;
         this._focusCandidates = [];
+        this._releaseFocus([this._forceSection, this._selectSection, this._exclusions.menu]
+            .concat(GROUPS.map((def) => this._groups[def.key].menu)));
         this._renderForce(data);
         this._pruneDecisions(data);
 
@@ -659,6 +694,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         sub.label.text = "Exclusions  (" + list.length + ")";
         list.forEach((ex) => {
             let item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+            let line = rowBox(item);
             let box = new St.BoxLayout({ vertical: true, style: "padding: 2px 0;" });
             let name = ex.label || "Exclusion sans nom";
             box.add(new St.Label({ text: name }));
@@ -669,7 +705,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
             if (!ex.label) bits.push("ancienne, signature " + ex.sig.slice(0, 8));
             box.add(new St.Label({ text: bits.join("  ·  "), style: "font-size: 0.85em;",
                 opacity: SECONDARY }));
-            item.addActor(box, { expand: true });
+            line.add(box, { expand: true });
             let btn = new St.Button({ label: "Réactiver", can_focus: true,
                 style: "padding: 2px 8px;", accessible_name: "Réactiver " + name });
             new Tooltips.Tooltip(btn, "Signaler de nouveau " + name);
@@ -677,7 +713,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 this._exclude({ remove: [ex.sig] }, name + " sera de nouveau signalé.");
                 return Clutter.EVENT_STOP;
             });
-            item.addActor(btn, { expand: false });
+            line.add(btn, CENTERED);
             sub.menu.addMenuItem(item);
         });
     }
@@ -688,6 +724,7 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
     }
 
     _renderSelectBar() {
+        this._releaseFocus([this._selectSection]);
         this._selectSection.removeAll();
         if (!this._selecting) {
             let enter = keepOpen(new PopupMenu.PopupIconMenuItem(
