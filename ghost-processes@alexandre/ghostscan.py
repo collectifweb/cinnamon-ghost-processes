@@ -124,6 +124,11 @@ INTERPRETER_OPTIONS = {
     "php": ({"-r"}, {"-d", "-c", "-S", "-t"}),
 }
 
+# Sessions d'agents (D2, 2026-12-24) : jamais confirmées, mémoire estimée.
+AGENT_NAMES = {"claude", "codex"}
+# Options qui donnent son nom à une session, dans cet ordre de préférence.
+AGENT_NAME_OPTIONS = ("--name", "--remote-control")
+
 # Arguments volatils retirés de la signature d'ignoré : sans cela, un port
 # aléatoire (OpenDesign tire 40421 puis 36333) rendrait la signature instable
 # entre deux lancements.
@@ -640,12 +645,22 @@ def ignore_signature(info):
 def display_name(info):
     """Nom lisible : `ps` affiche « MainThread » pour OpenDesign."""
     name = info["name"] or "?"
+    if info.get("is_agent"):
+        label = agent_label(info["argv"])
+        prog = name if name in AGENT_NAMES else _base(info["argv"][0] if info["argv"] else name)
+        if not label and info["cwd"] and info["cwd"] != os.path.expanduser("~"):
+            label = os.path.basename(info["cwd"])
+        return "%s (%s)" % (label, prog) if label else prog
+    if info.get("unit") and info.get("origin") == "service":
+        return info["unit"]
     if name not in GENERIC_NAMES:
         return name
-    if info["project"]:
-        base = os.path.basename(info["project"])
-    elif info["cwd"] and info["cwd"] != os.path.expanduser("~"):
+    # Le dossier courant prime sur la racine du projet : un service lancé dans
+    # Projet/sous-outil s'appelle sous-outil, pas Projet.
+    if info["cwd"] and info["cwd"] != os.path.expanduser("~"):
         base = os.path.basename(info["cwd"])
+    elif info["project"]:
+        base = os.path.basename(info["project"])
     else:
         # Seul le script d'un interpréteur sert de titre, et seulement s'il a
         # l'allure d'un nom de fichier ou de module : jamais un mot libre, une
@@ -710,6 +725,86 @@ def blacklisted(name, exe, cmdline):
     if any(s in blob for s in SELF_MARKERS):
         return True
     return False
+
+
+def read_cgroup(pid):
+    """Chemin cgroup v2 du processus (ligne `0::`), None s'il est illisible."""
+    try:
+        with open("/proc/%d/cgroup" % pid) as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    return line[3:].strip()
+    except OSError:
+        pass
+    return None
+
+
+def origin_of(path):
+    """Comment le processus a été lancé, d'après la dernière composante de son
+    cgroup : (origine, nom). Sans cgroup lisible, « inconnue », sans déduction.
+
+    - app.slice/<nom>.service     → service voulu (systemd --user)
+    - <autre>/<nom>.service       → service du bureau (dbus, gvfs, pipewire…)
+    - app.slice/app-<id>-<n>.scope → lancement d'une application
+    - tmux-spawn-*.scope, vte-spawn-*.scope → volet tmux, terminal
+    """
+    if not path:
+        return ("inconnue", None)
+    comps = path.rstrip("/").split("/")
+    leaf = comps[-1]
+    parent = comps[-2] if len(comps) > 1 else ""
+    if leaf.startswith("tmux-spawn-"):
+        return ("tmux", None)
+    if leaf.startswith("vte-spawn-"):
+        return ("terminal", None)
+    if leaf.endswith(".service") and not leaf.startswith("user@"):
+        unit = leaf[:-len(".service")]
+        return ("service", unit) if parent == "app.slice" else ("bureau", unit)
+    m = re.match(r"app-(.+?)(?:-\d+)?\.scope$", leaf)
+    if m and parent == "app.slice":
+        return ("app", m.group(1))
+    if re.match(r"session-\w+\.scope$", leaf):
+        return ("session", None)
+    return ("inconnue", None)
+
+
+ORIGIN_LABELS = {
+    "tmux": "lancé dans tmux",
+    "terminal": "lancé dans un terminal",
+    "service": "service %s",
+    "bureau": "service du bureau %s",
+    "app": "application %s",
+}
+
+
+def origin_reason(origin, unit):
+    label = ORIGIN_LABELS.get(origin)
+    if not label:
+        return None
+    return label % unit if "%s" in label else label
+
+
+def is_agent(name, argv, exe):
+    """Session d'agent (claude, codex), reconnue par son nom de programme,
+    jamais par une recherche dans le texte de la commande."""
+    if name in AGENT_NAMES:
+        return True
+    if argv and _base(argv[0]) in AGENT_NAMES:
+        return True
+    idx = _program_index(argv, exe)
+    return bool(idx) and _base(argv[idx]) in AGENT_NAMES
+
+
+def agent_label(argv):
+    """Nom de la session (`--name`, sinon `--remote-control`), jamais la consigne."""
+    for opt in AGENT_NAME_OPTIONS:
+        if opt in argv:
+            i = argv.index(opt)
+            if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+                return argv[i + 1][:60]
+    if "--chrome-native-host" in argv:
+        return "pont navigateur"
+    return None
 
 
 def collect(uid):
@@ -846,7 +941,10 @@ def scan(cfg):
         might_serve = bool(proc_ports) and not visible
         might_orphan = meta["ppid"] <= 1 and not visible
         might_hog = (rss + swap) >= prefilter and not visible
-        if not (might_serve or might_orphan or might_hog):
+        # Les sessions d'agents passent toutes, légères ou fenêtrées : la
+        # demande est de les voir regroupées, pas seulement les grosses.
+        agent = is_agent(meta["name"], argv, exe)
+        if not (might_serve or might_orphan or might_hog or agent):
             continue
 
         try:
@@ -869,18 +967,31 @@ def scan(cfg):
             "connected": bool(served is not None and proc_ports and (
                 {p["port"] for p in proc_ports} & served.get(pid, set()))),
             "project": find_project_root(cwd),
-            "is_service": pid in service_pids,
+            "is_agent": agent,
             "is_desktop_app": is_desktop_app(meta["name"], exe, desktop_bins),
             "_proc": proc,
         }
+        # Origine lue pour les seuls retenus (0,3 ms pour une vingtaine).
+        # Service : cgroup d'un service voulu, ou MainPID connu de systemctl,
+        # qui ne donne pas toujours le nom de l'unité.
+        info["origin"], info["origin_name"] = origin_of(read_cgroup(pid))
+        info["is_service"] = info["origin"] == "service" or pid in service_pids
+        info["unit"] = (info["origin_name"] if info["origin"] in ("service", "bureau")
+                        else None)
         info["ignore_signature"] = ignore_signature(info)
         skip = is_ignored(info, ignored)
         if skip:
             continue
         candidates.append(info)
 
-    # memory_full_info() uniquement sur les retenus.
+    # memory_full_info() uniquement sur les retenus. Pas pour les agents :
+    # 5,6 ms chacun (16 sessions = 90 ms mesurés le 2026-12-24), pour une
+    # mémoire jamais comptée. RSS + swap suffit, annoncée comme estimation.
     for info in candidates:
+        info["estimated"] = info["is_agent"]
+        if info["is_agent"]:
+            info["uss"] = info["pss"] = info["rss"]
+            continue
         try:
             full = info["_proc"].memory_full_info()
             info["uss"] = full.uss
@@ -1178,7 +1289,10 @@ def classify(info, cfg, window_ok):
         reasons.append("aucune fenêtre")
     if info["age"] > 3600:
         reasons.append("actif depuis %dh" % int(info["age"] // 3600))
-    if info["is_service"]:
+    origin = origin_reason(info.get("origin"), info.get("origin_name"))
+    if origin:
+        reasons.append(origin)
+    elif info["is_service"]:
         reasons.append("service systemd --user")
     if info["is_desktop_app"]:
         reasons.append("application de bureau installée")
@@ -1193,8 +1307,21 @@ def classify(info, cfg, window_ok):
     # des connexions illisibles ne prouvent pas qu'il n'y en a aucune.
     unused = info["connections_ok"] and not info["connected"]
 
+    # 0. Décisions d'Alexandre du 2026-12-24, avant les règles 1 et 2 :
+    #    une session d'agent porte une conversation (D2) ; un service est lancé
+    #    et maintenu exprès (D1). Ni l'une ni l'autre n'est jamais confirmée.
+    #    Ce n'est pas l'exemption que l'invariant 3 interdit : un lanceur
+    #    .desktop, lui, n'exempte toujours de rien.
+    if info.get("is_agent"):
+        info["category"] = "agent"
+        label = agent_label(info["argv"])
+        if label:
+            reasons.insert(0, "session %s" % label)
+        reasons.append("mémoire estimée")
+    elif info["is_service"]:
+        info["category"] = "desktop_service"
     # 1. Serveur de dev oublié
-    if (info["ports"] and info["project"] and (dev_exec or dev_cmd)
+    elif (info["ports"] and info["project"] and (dev_exec or dev_cmd)
             and not info["visible"] and info["age"] >= cfg["min_age_server"]):
         info["category"] = "server"
         info["confirmed"] = window_ok and unused
@@ -1226,7 +1353,7 @@ def classify(info, cfg, window_ok):
 
 def build_output(entries, containers, window_ok, started, cfg):
     sections = {"server": [], "orphan": [], "hog": [], "desktop_service": [],
-                "container": []}
+                "agent": [], "container": []}
     groups = {}
 
     for info in entries:
@@ -1252,6 +1379,12 @@ def build_output(entries, containers, window_ok, started, cfg):
             "reasons": info["reasons"],
             "kill_token": kill_token(info),
             "ignore_signature": info["ignore_signature"],
+            "origin": info.get("origin"),
+            "unit": info.get("unit"),
+            "estimated": info.get("estimated", False),
+            # D1 : un service ne s'arrête pas d'ici (il serait relancé, ou
+            # c'est un service du bureau). L'exclure reste possible.
+            "stoppable": not info["is_service"],
         }
         sections[info["category"]].append(row)
 
@@ -1369,6 +1502,9 @@ def revalidate(pid, token):
         return None, "process_gone"
     if blacklisted(name, info["exe"], info["cmdline_raw"]):
         return None, "blacklisted"
+    # D1 : un service ne s'arrête pas d'ici, même avec un jeton valide.
+    if origin_of(read_cgroup(pid))[0] == "service" or pid in systemd_user_service_pids():
+        return None, "service"
     return proc, None
 
 
@@ -1582,14 +1718,14 @@ def describe_docker(state):
 def render(res):
     titles = {"server": "SERVEURS LOCAUX", "orphan": "ORPHELINS",
               "hog": "GLOUTONS (suspects)", "desktop_service": "APPS / SERVICES",
-              "container": "CONTENEURS DOCKER"}
+              "agent": "SESSIONS D'AGENTS", "container": "CONTENEURS DOCKER"}
     print("Scan en %.1f ms — signal fenêtre : %s"
           % (res["duration_ms"], "ok" if res["window_signal_ok"] else "INDISPONIBLE"))
     count = res["totals"]["confirmed_count"]
     print("Récupérable (confirmés) : %.0f Mo sur %d fantôme%s"
           % (res["totals"]["confirmed_bytes"] / MB, count, "s" if count > 1 else ""))
     print("Docker : %s\n" % describe_docker(res["docker"]))
-    for key in ("server", "orphan", "container", "hog", "desktop_service"):
+    for key in ("server", "orphan", "container", "hog", "desktop_service", "agent"):
         rows = res["sections"][key]
         if not rows:
             continue
@@ -1602,8 +1738,9 @@ def render(res):
                 ident = "%d conteneurs" % len(r["members"])
             else:
                 ident = "id=%s" % r["short_id"]
-            print("  [%s] %-30s %-16s %6.0f Mo (uss %.0f + swap %.0f)"
+            print("  [%s] %-30s %-16s %6.0f Mo (%s %.0f + swap %.0f)"
                   % (flag, r["display_name"][:30], ident, r["cost"] / MB,
+                     "rss" if r.get("estimated") else "uss",
                      r["uss"] / MB, r["swap"] / MB))
             print("           %s" % " · ".join(r["reasons"]))
         print()

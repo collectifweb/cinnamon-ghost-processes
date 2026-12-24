@@ -25,7 +25,8 @@ const SECTIONS = [
     { key: "orphan", title: "Orphelins" },
     { key: "container", title: "Conteneurs Docker" },
     { key: "hog", title: "Gros consommateurs (suspects)" },
-    { key: "desktop_service", title: "Applications et services" }
+    { key: "desktop_service", title: "Applications et services" },
+    { key: "agent", title: "Sessions d'agents" }
 ];
 
 function formatSize(bytes) {
@@ -138,7 +139,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         titleBox.add(label);
 
         let cost = new St.Label({
-            text: "   " + formatSize(row.cost),
+            // Mémoire estimée (sessions d'agents) : marquée comme telle.
+            text: "   " + (row.estimated ? "≈ " : "") + formatSize(row.cost),
             style: row.confirmed
                 ? "color: #e07a5f; font-weight: bold;"
                 : "color: #999;"
@@ -173,8 +175,10 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
         item.addActor(box, { expand: true });
 
         // Sans jeton (identité non établie), rien à arrêter : pas de bouton.
+        // Le moteur décide : pas de bouton pour un service (D1).
         let stoppable = row.members
-            ? row.members.every((m) => m.kill_token) : !!row.kill_token;
+            ? row.members.every((m) => m.kill_token)
+            : !!row.kill_token && row.stoppable !== false;
         let killBtn = new St.Button({
             visible: stoppable,
             child: new St.Icon({
@@ -430,8 +434,9 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 return;
             }
             this._resisted.delete(row.kill_token);
-            Main.notify("Processus fantômes",
-                row.display_name + " arrêté — " + formatSize(row.cost) + " libérés.");
+            // Une mémoire estimée n'est jamais annoncée comme libérée.
+            Main.notify("Processus fantômes", row.display_name + " arrêté"
+                + (row.estimated ? "." : " — " + formatSize(row.cost) + " libérés."));
             this._scan(true);
         });
     }
@@ -482,6 +487,8 @@ class GhostProcessesApplet extends Applet.TextIconApplet {
                 + "par sécurité. Actualisez puis réessayez.",
             process_gone: "Le processus n'existe plus.",
             blacklisted: "Ce processus est protégé et ne peut pas être arrêté.",
+            service: "Ce processus appartient à un service : il ne s'arrête pas "
+                + "depuis l'applet.",
             uid_mismatch: "Ce processus ne vous appartient pas.",
             access_denied: "Permission refusée.",
             docker_unreachable: "Docker ne répond plus.",

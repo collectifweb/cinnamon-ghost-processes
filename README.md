@@ -38,16 +38,24 @@ Le compteur du panneau n'affiche que la mémoire des **fantômes confirmés** �
 jamais celle de vos applications de bureau ni de vos services. L'icône, un fantôme
 recoloré par le thème, dit l'état d'un coup d'œil : en contour quand il n'y a rien à
 signaler, pleine quand des fantômes sont confirmés, marquée d'un « ! » quand l'analyse
-a échoué. Le menu détaille cinq sections :
+a échoué. Le menu détaille six sections :
 
 - **Serveurs locaux oubliés** — port ouvert, lancé depuis un projet, sans fenêtre
 - **Orphelins** — parent mort, lancé depuis un projet
 - **Conteneurs Docker** — en marche, mais inutilisés depuis assez longtemps
 - **Gros consommateurs** — au-dessus du seuil, sans fenêtre : signalés comme *suspects*
-- **Applications et services** — affichés avec leur coût, jamais comptés au total
+- **Applications et services** — affichés avec leur coût, jamais comptés au total.
+  Un service `systemd --user` n'a pas de bouton d'arrêt : il est lancé exprès, et
+  systemd le relancerait
+- **Sessions d'agents** — chaque session Claude ou Codex, sous son nom (`--name`,
+  `--remote-control`) ; jamais comptées, puisqu'arrêter une session coupe une
+  conversation. Leur mémoire est estimée (marquée « ≈ ») : la mesurer exactement
+  coûterait 90 ms pour 16 sessions
 
 Chaque ligne indique le port, le projet, le PID, l'âge, le swap et les raisons du
-signalement. Deux boutons : arrêter, ou exclure définitivement.
+signalement, dont l'origine du processus (lancé dans tmux, dans un terminal, par une
+application ou par un service), lue dans son cgroup. Deux boutons : arrêter, ou
+exclure définitivement.
 
 ## En ligne de commande
 
@@ -171,12 +179,15 @@ ghostscan.py --ignore-remove <signature>
 python3 tests/test_ghostscan.py
 ```
 
-77 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
+83 tests sur fixtures simulées, couvrant les cas non reproductibles à la demande :
 Slack et Telegram au systray, Syncthing, `cinnamon`, service systemd, build sans
 port, dossier inaccessible, absence de `DISPLAY`, conteneur relancé à l'instant,
 conteneur en cours d'utilisation, Docker absent, projet compose dont un seul
 conteneur sert encore, conteneur recréé entre l'analyse et l'arrêt, session d'agent
-dont la consigne cite « vite » ou un chemin `node_modules`.
+dont la consigne cite « vite » ou un chemin `node_modules`. Une analyse complète
+d'un poste type (serveur oublié dans tmux, services par cgroup ou par MainPID,
+Syncthing, Aparté, OpenDesign, sessions d'agents) passe du tableau de processus
+jusqu'au JSON.
 
 ## Limites connues
 

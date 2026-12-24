@@ -812,5 +812,222 @@ class TestContainerStop(ContainerHarness):
         self.assertEqual(self.posts, [])
 
 
+class FakeProc:
+    """Processus imité pour scan() : seuls les appels réellement faits par le
+    moteur existent. Les PID sont au-delà de pid_max : os.getpgid() échoue."""
+
+    def __init__(self, pid, name, argv, exe="", cwd="", ppid=5000000, rss=50 * MB,
+                 uss=None, swap=0, age=10 * HOUR):
+        self.pid = pid
+        self.info = {"pid": pid, "ppid": ppid, "name": name,
+                     "uids": type("U", (), {"real": os.getuid()})(),
+                     "create_time": time.time() - age}
+        self._argv, self._exe, self._cwd = argv, exe, cwd
+        self.rss, self.swap = rss, swap
+        self.uss = rss if uss is None else uss
+        self.full_calls = 0
+
+    def memory_info(self):
+        return type("M", (), {"rss": self.rss})()
+
+    def cmdline(self):
+        return self._argv
+
+    def exe(self):
+        return self._exe
+
+    def cwd(self):
+        return self._cwd
+
+    def memory_full_info(self):
+        self.full_calls += 1
+        return type("F", (), {"uss": self.uss, "pss": self.uss, "swap": self.swap})()
+
+
+class TestScanEndToEnd(unittest.TestCase):
+    """Du tableau de processus jusqu'au JSON, comme le reçoit l'applet : le
+    pré-filtre, l'origine, la classification et les totaux ensemble."""
+
+    APP = "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+    TMUX = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-6c2b5146-6b8a.scope"
+    VTE = APP + "app-org.gnome.Terminal.slice/vte-spawn-1f2e3d4c-aaaa.scope"
+
+    def setUp(self):
+        self.procs, self.cgroups, self.ports, self.served = [], {}, {}, {}
+        self.wins, self.window_ok, self.main_pids, self.desktop = set(), True, set(), set()
+        self.projects = {}
+        saved = {}
+        def patch(name, value, mod=gs):
+            saved[(mod, name)] = getattr(mod, name)
+            setattr(mod, name, value)
+        patch("process_iter", lambda fields=None: list(self.procs), gs.psutil)
+        patch("read_vmswap", lambda pid: self.by_pid[pid].swap)
+        patch("window_pids", lambda: (self.wins, self.window_ok))
+        patch("listening_ports", lambda: (self.ports, set(), self.served))
+        patch("systemd_user_service_pids", lambda: self.main_pids)
+        patch("desktop_app_binaries", lambda: self.desktop)
+        patch("load_ignored", lambda: {"commands": [], "projects": [], "once": []})
+        patch("read_cgroup", lambda pid: self.cgroups.get(pid))
+        patch("find_project_root", lambda cwd: next(
+            (p for p in self.projects if cwd and cwd.startswith(p)), None))
+        self.addCleanup(lambda: [setattr(m, n, v) for (m, n), v in saved.items()])
+
+    def add(self, *args, cgroup=None, port=None, **kw):
+        proc = FakeProc(5000000 + len(self.procs) + 1, *args, **kw)
+        self.procs.append(proc)
+        if cgroup:
+            self.cgroups[proc.pid] = cgroup
+        if port:
+            self.ports[proc.pid] = [{"ip": "127.0.0.1", "port": port}]
+        return proc
+
+    def scan(self):
+        self.by_pid = {p.pid: p for p in self.procs}
+        res = gs.scan(dict(CFG, containers=False))
+        self.rows = {r["pid"]: r for s in res["sections"].values() for r in s}
+        return res
+
+    def test_poste_type(self):
+        self.projects = {"/home/u/visionneuse": 1, "/home/u/aparte": 1,
+                         "/home/u/open-design": 1, "/home/u/CW_chef": 1}
+        vite = self.add("node", ["node", "/home/u/visionneuse/node_modules/.bin/vite"],
+                        exe="/usr/bin/node", cwd="/home/u/visionneuse", port=5181,
+                        age=32 * HOUR, cgroup=self.TMUX)
+        preview = self.add("node", ["node", "/home/u/visionneuse/node_modules/.bin/vite",
+                                    "preview"], exe="/usr/bin/node",
+                           cwd="/home/u/visionneuse", port=5182,
+                           cgroup=self.APP + "visionneuse-lien.service")
+        restaurant = self.add("python3", ["/usr/bin/python3", "-I", "serveur.py"],
+                              exe="/usr/bin/python3.12",
+                              cwd="/home/u/CW_chef/vue-restaurant", port=8737,
+                              cgroup=None)
+        self.main_pids = {restaurant.pid}
+        syncthing = self.add("syncthing", ["/usr/bin/syncthing", "serve"],
+                             exe="/usr/bin/syncthing", port=8384, rss=400 * MB,
+                             cgroup=self.APP + "syncthing.service")
+        self.desktop = {"syncthing", "aparte"}
+        aparte = self.add("python3", ["/home/u/aparte/.venv/bin/python", "app.py"],
+                          exe="/usr/bin/python3.12", cwd="/home/u/aparte", ppid=1,
+                          rss=156 * MB, swap=1096 * MB, cgroup=self.APP + "app-aparte-31.scope")
+        design = self.add("MainThread", ["node", "server.js", "--port", "40421"],
+                          exe="/home/u/.nvm/versions/node/v24/bin/node",
+                          cwd="/home/u/open-design", port=40421,
+                          cgroup=self.APP + "app-open-design-12.scope")
+        chef = self.add("claude", ["/home/u/.local/bin/claude", "--remote-control",
+                                   "Chef CW", "Consigne : fais-le vite, lance le dev"],
+                        exe="/home/u/.local/share/claude/versions/2.1", cwd="/home/u/CW_chef",
+                        port=37073, rss=120 * MB, cgroup=self.TMUX)
+        fenetre = self.add("claude", ["/home/u/.local/bin/claude"],
+                           exe="/home/u/.local/share/claude/versions/2.1",
+                           cwd="/home/u/notes", ppid=5000999, rss=40 * MB, cgroup=self.VTE)
+        self.wins = {fenetre.pid}
+        res = self.scan()
+
+        # Le vrai fantôme : confirmé, origine dite.
+        self.assertTrue(self.rows[vite.pid]["confirmed"])
+        self.assertIn("lancé dans tmux", self.rows[vite.pid]["reasons"])
+        # D1 : services, par cgroup ou par MainPID, jamais confirmés ni arrêtables.
+        for proc in (preview, restaurant, syncthing):
+            row = self.rows[proc.pid]
+            self.assertEqual(row["category"], "desktop_service", row["display_name"])
+            self.assertFalse(row["confirmed"])
+            self.assertFalse(row["stoppable"])
+        self.assertEqual(self.rows[preview.pid]["display_name"], "visionneuse-lien")
+        self.assertEqual(self.rows[restaurant.pid]["display_name"], "vue-restaurant (python)",
+                         "MainPID seul : pas de nom d'unité, le dossier courant prime")
+        # Invariant 3 : le lanceur .desktop n'exempte pas Aparté.
+        self.assertEqual(self.rows[aparte.pid]["category"], "orphan")
+        self.assertTrue(self.rows[aparte.pid]["confirmed"])
+        self.assertTrue(self.rows[design.pid]["confirmed"])
+        self.assertEqual(self.rows[design.pid]["display_name"], "open-design (node)")
+        # D2 : sessions jamais confirmées, mémoire estimée sans memory_full_info,
+        # celle d'un terminal visible comprise.
+        for proc in (chef, fenetre):
+            row = self.rows[proc.pid]
+            self.assertEqual(row["category"], "agent")
+            self.assertFalse(row["confirmed"])
+            self.assertTrue(row["estimated"])
+            self.assertEqual(proc.full_calls, 0)
+        self.assertEqual(self.rows[chef.pid]["display_name"], "Chef CW (claude)")
+        self.assertEqual(self.rows[fenetre.pid]["display_name"], "notes (claude)")
+        # Le compteur ne totalise que les confirmés.
+        confirmed = {vite.pid, aparte.pid, design.pid}
+        self.assertEqual(res["totals"]["confirmed_count"], len(confirmed))
+        self.assertEqual(res["totals"]["confirmed_bytes"],
+                         sum(self.rows[p]["cost"] for p in confirmed))
+
+    def test_serveur_utilise_par_une_autre_session(self):
+        self.projects = {"/home/u/site": 1}
+        php = self.add("php8.3", ["php", "-S", "127.0.0.1:8080"], exe="/usr/bin/php8.3",
+                       cwd="/home/u/site", port=8080, age=20 * 60, cgroup=self.TMUX)
+        self.served = {php.pid: {8080}}
+        self.scan()
+        self.assertFalse(self.rows[php.pid]["confirmed"])
+        self.assertIn("connexion en cours", self.rows[php.pid]["reasons"])
+
+    def test_sans_signal_fenetre_aucun_processus_confirme(self):
+        self.projects = {"/home/u/p": 1}
+        vite = self.add("node", ["node", "node_modules/.bin/vite"], exe="/usr/bin/node",
+                        cwd="/home/u/p", port=5173, cgroup=self.TMUX)
+        self.window_ok = False
+        res = self.scan()
+        # Mode prudent : tout est réputé visible, le serveur n'est même pas listé.
+        self.assertNotIn(vite.pid, self.rows)
+        self.assertEqual(res["totals"]["confirmed_count"], 0)
+
+
+class TestOrigin(unittest.TestCase):
+    def test_lecture_du_cgroup(self):
+        base = "/user.slice/user-1000.slice/user@1000.service/"
+        cases = {
+            base + "app.slice/syncthing.service": ("service", "syncthing"),
+            base + "session.slice/dbus.service": ("bureau", "dbus"),
+            base + "app.slice/app-org.gnome.Terminal.slice/gnome-terminal-server.service":
+                ("bureau", "gnome-terminal-server"),
+            base + "app.slice/app-org.chromium.Chromium-388240.scope":
+                ("app", "org.chromium.Chromium"),
+            base + "tmux-spawn-175d2ed5-f015-43e2.scope": ("tmux", None),
+            base + "app.slice/app-org.gnome.Terminal.slice/vte-spawn-1f2e.scope":
+                ("terminal", None),
+            "/user.slice/user-1000.slice/session-c2.scope": ("session", None),
+            "/user.slice/user-1000.slice/user@1000.service": ("inconnue", None),
+            base + "init.scope": ("inconnue", None),
+            None: ("inconnue", None),
+        }
+        for path, expected in cases.items():
+            self.assertEqual(gs.origin_of(path), expected, path)
+
+    def test_nom_de_session(self):
+        self.assertEqual(gs.agent_label(["claude", "--name", "Chef Carange"]), "Chef Carange")
+        self.assertEqual(gs.agent_label(["claude", "--remote-control", "Chef CW", "x"]),
+                         "Chef CW")
+        self.assertEqual(gs.agent_label(["claude", "--chrome-native-host"]),
+                         "pont navigateur")
+        self.assertIsNone(gs.agent_label(["claude", "--resume"]))
+        self.assertIsNone(gs.agent_label(["claude", "--remote-control", "--name"]))
+
+    def test_agents_reconnus_par_le_programme(self):
+        self.assertTrue(gs.is_agent("claude", ["/home/u/.local/bin/claude"], ""))
+        self.assertTrue(gs.is_agent("node", ["node", "/opt/codex/bin/codex.js"],
+                                    "/usr/bin/node"))
+        self.assertFalse(gs.is_agent("python3", ["python3", "-c", "import claude"], ""))
+        self.assertFalse(gs.is_agent("vim", ["vim", "claude.md"], "/usr/bin/vim"))
+
+    def test_arret_d_un_service_refuse(self):
+        import subprocess
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        saved = (gs.read_cgroup, gs.kill_token)
+        gs.read_cgroup = lambda pid: "/x/user@1000.service/app.slice/vue-restaurant.service"
+        gs.kill_token = lambda info: "jeton"
+        try:
+            proc, err = gs.revalidate(child.pid, "jeton")
+        finally:
+            gs.read_cgroup, gs.kill_token = saved
+        self.assertIsNone(proc)
+        self.assertEqual(err, "service")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
